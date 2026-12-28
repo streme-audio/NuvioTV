@@ -356,7 +356,7 @@ internal fun buildContinueWatchingItem(
                 } else {
                     item.progress.poster ?: item.progress.backdrop
                 },
-                mdbListRatings = item.mdbListRatings
+                mdbListRatings = if (!isSeries) item.mdbListRatings else heroRatingsForSeries(item.mdbListRatings, item.episodeImdbRating?.takeIf { detailImdbRatingsVisibility.showEpisodeRating(isWatched = item.progress.isCompleted()) })
             )
         }
         is ContinueWatchingItem.NextUp -> {
@@ -388,7 +388,7 @@ internal fun buildContinueWatchingItem(
                 } else {
                     firstNonBlank(item.info.poster, item.info.backdrop, item.info.thumbnail)
                 },
-                mdbListRatings = item.info.mdbListRatings
+                mdbListRatings = heroRatingsForSeries(item.info.mdbListRatings, item.info.imdbRating?.takeIf { detailImdbRatingsVisibility.showEpisodeRating(isWatched = false) })
             )
         }
     }

@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -195,6 +196,19 @@ class MdbListRatingsLoaderTest {
 
         assertEquals(7.2, loader.getRatings("movie", "tt1", requireNotNull(client.credential("")))?.imdb)
         assertEquals(2, harness.engine.requests.size)
+    }
+
+    @Test
+    fun `cancelling one waiter leaves the shared request to the others and the cache`() = runTest {
+        val loader = loader()
+        val cancelled = async { loader.getRatings("movie", "tt1", credential) }
+        val waiting = async { loader.getRatings("movie", "tt1", credential) }
+        runCurrent()
+        cancelled.cancelAndJoin()
+
+        assertEquals(8.1, waiting.await()?.imdb)
+        assertEquals(8.1, loader.getRatings("movie", "tt1", credential)?.imdb)
+        coVerify(exactly = 1) { api.getMedia(any(), any(), any(), any(), any()) }
     }
 
     private fun TestScope.loader() = MdbListRatingsLoader(client, scope = backgroundScope) { now }

@@ -270,6 +270,18 @@ class MDBListRepositoryTest {
         return MDBListRepository(client, store, mockk<TmdbService>(), MdbListRatingsLoader(client, scope = backgroundScope))
     }
 
+    @Test
+    fun `id and type lookup returns ratings filtered by enabled providers`() = runTest {
+        coEvery { api.getMedia(any(), any(), any(), any(), any()) } returns Response.success(media)
+        val repository = repository()
+
+        val ratings = requireNotNull(repository.getRatingsForItem("tt1234567", "series"))
+
+        assertEquals(72.0, ratings.tomatoes)
+        assertEquals(85.0, ratings.audience)
+        assertNull(ratings.imdb)
+    }
+
     private fun meta(mediaType: String = "movie"): Meta = mockk {
         every { id } returns "tt1234567"
         every { apiType } returns mediaType

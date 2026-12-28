@@ -1631,6 +1631,7 @@ private suspend fun HomeViewModel.enrichVisibleContinueWatchingItems(
         .awaitAll()
         .sortedBy { it.first }
         .map { it.second }
+        .let { withMdbListRatings(it) }
 
     // Re-sort if any sortTimestamp changed during enrichment (e.g. release alert
     // detected after TMDB provided a more accurate release date).
