@@ -18,8 +18,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okio.ByteString.Companion.encodeUtf8
+import okio.ByteString.Companion.toByteString
 import retrofit2.Response
 import java.io.IOException
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -121,18 +124,13 @@ class TraktAuthService @Inject constructor(
     // call), so only the client ID is required. Without a secret the device flow uses PKCE instead.
     fun hasRequiredCredentials(): Boolean = BuildConfig.TRAKT_CLIENT_ID.isNotBlank()
 
-    private val clientSecret: String? get() = BuildConfig.TRAKT_CLIENT_SECRET.takeIf { it.isNotBlank() }
+    internal val clientSecret: String? get() = BuildConfig.TRAKT_CLIENT_SECRET.takeIf { it.isNotBlank() }
 
-    @Volatile private var pkceVerifier: String? = null
+    private fun newPkceVerifier(): String =
+        ByteArray(48).also { SecureRandom().nextBytes(it) }.toByteString().base64Url()
 
-    private fun newPkceChallenge(): String? {
-        if (clientSecret != null) { pkceVerifier = null; return null }
-        val bytes = ByteArray(48).also { java.security.SecureRandom().nextBytes(it) }
-        val verifier = android.util.Base64.encodeToString(bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)
-        pkceVerifier = verifier
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
-        return android.util.Base64.encodeToString(digest, android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)
-    }
+    private fun pkceChallenge(verifier: String): String =
+        verifier.encodeUtf8().sha256().base64Url().trimEnd('=')
 
     suspend fun getCurrentAuthState(): TraktAuthState = traktAuthDataStore.getCurrentState()
 
@@ -168,7 +166,8 @@ class TraktAuthService @Inject constructor(
 
         // Issue a request, auto-retrying once on a transient 429 using the
         // Retry-After header when the server supplies a short back-off.
-        val codeChallenge = newPkceChallenge()
+        val codeVerifier = if (clientSecret == null) newPkceVerifier() else null
+        val codeChallenge = codeVerifier?.let(::pkceChallenge)
         suspend fun requestOnce(): Response<TraktDeviceCodeResponseDto> =
             traktApi.requestDeviceCode(
                 TraktDeviceCodeRequestDto(
@@ -198,7 +197,7 @@ class TraktAuthService @Inject constructor(
 
         val body = response.body()
         if (response.isSuccessful && body != null) {
-            traktAuthDataStore.saveDeviceFlow(body)
+            traktAuthDataStore.saveDeviceFlow(body, codeVerifier)
             return Result.success(body)
         }
 
@@ -232,7 +231,7 @@ class TraktAuthService @Inject constructor(
                     code = deviceCode,
                     clientId = BuildConfig.TRAKT_CLIENT_ID,
                     clientSecret = clientSecret,
-                    codeVerifier = if (clientSecret == null) pkceVerifier else null
+                    codeVerifier = state.codeVerifier
                 )
             )
         } catch (e: IOException) {

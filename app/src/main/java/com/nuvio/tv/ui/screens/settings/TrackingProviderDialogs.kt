@@ -117,14 +117,17 @@ internal fun TraktAccountDialog(
             titleTextAlign = TextAlign.Center,
             suppressFirstKeyUp = false
         ) {
-            val displayUrl = state.verificationUrl ?: TRAKT_ACTIVATION_URL
-            val qrUrl = state.deviceUserCode?.let { "$TRAKT_ACTIVATION_URL/$it" } ?: displayUrl
+            val displayUrl = state.verificationUrl?.ifBlank { null } ?: TRAKT_ACTIVATION_URL
+            val qrUrl = state.deviceUserCode?.let { "${displayUrl.trimEnd('/')}/$it" } ?: displayUrl
+            // The translated texts name Trakt's usual address; show the one Trakt returned instead.
+            fun String.withReturnedAddress() =
+                replace(TRAKT_ACTIVATION_URL.substringAfter("://"), displayUrl.substringAfter("://"))
             TrackingDeviceAuthContent(
                 providerName = stringResource(R.string.trakt_name),
                 logo = logo,
                 logoContentDescription = stringResource(R.string.cd_trakt_logo),
                 qrContentDescription = stringResource(R.string.cd_trakt_qr),
-                instruction = stringResource(R.string.trakt_awaiting_instruction),
+                instruction = stringResource(R.string.trakt_awaiting_instruction).withReturnedAddress(),
                 userCode = state.deviceUserCode,
                 displayUrl = displayUrl,
                 qrUrl = qrUrl,
@@ -132,7 +135,7 @@ internal fun TraktAccountDialog(
                 isLoading = state.isLoading,
                 isPolling = state.isPolling,
                 credentialsConfigured = state.credentialsConfigured,
-                statusMessage = state.statusMessage,
+                statusMessage = state.statusMessage?.withReturnedAddress(),
                 errorMessage = state.errorMessage,
                 missingCredentialsMessage = stringResource(R.string.trakt_missing_credentials),
                 onStartConnection = onStartConnection,
