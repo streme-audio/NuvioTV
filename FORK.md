@@ -1,0 +1,44 @@
+# Encore
+
+A personal, unofficial fork of [NuvioTV](https://github.com/NuvioMedia/NuvioTV). It is not made, endorsed or supported by the Nuvio team; please do not report its problems to them. Licensed under GPL-3.0, like Nuvio. Encore uses Trakt but is not endorsed or certified by Trakt.
+
+Encore is a small series of commits on top of a **stable** Nuvio tag. For a new Nuvio release, the commits are applied again, in order. Each one is described here so that it can be repaired, or dropped once Nuvio does the same itself.
+
+## 1. MDBList ratings in the Continue Watching hero
+
+- **For the user:** focusing a Continue Watching card shows the chosen MDBList ratings at the top of Home, as for other titles. An episode keeps its own IMDb score; the other scores are the show's.
+- **Why:** Nuvio displays `mdbListRatings` for these items but never fetches them.
+- **Files:** `ui/screens/home/ContinueWatchingRatings.kt` and `data/repository/MDBListRatingsForItem.kt` (ours), one line in `HomeViewModelContinueWatching.kt`, two in `ModernHomeModels.kt`.
+- **Must stay true:** nothing is requested when "Use Ratings on Hero" is off; a failed lookup never changes or delays the row beyond the lookup itself; all lookups start together so the loader batches them.
+- **Tests:** `ModernHomeHeroRatingsTest`, `MDBListRepositoryTest`.
+- **When porting:** `MDBListRatingsForItem.kt` copies the media type mapping and `ContinueWatchingRatings.kt` the on/off check, so compare them with upstream. In 1.2, check that adding ratings does not mark incomplete next-up items as done (`cwDiskSeededNextUpOverlayIds`).
+- **Drop when:** upstream fills `mdbListRatings` for Continue Watching.
+
+## 2. Trakt sign-in without a client secret, on auth.trakt.tv
+
+- **For the user:** Trakt connects in Encore, and keeps working after 1 February 2027.
+- **Why:** new Trakt apps have only a client ID; Trakt moved all OAuth routes to `auth.trakt.tv`.
+- **Files:** `TraktAuthDtos.kt`, `TraktAuthService.kt`, `TraktAuthDataStore.kt`, `TraktApi.kt`, `TrackingProviderDialogs.kt`.
+- **Must stay true:** no `client_secret` is sent when there is none; the PKCE verifier is saved and cleared with its device code, per profile; only OAuth routes use the new host.
+- **Tests:** `TraktOAuthRequestTest`, `TraktAuthServiceTest`. They need a non-blank `TRAKT_CLIENT_ID`; any dummy value works.
+- **Credit:** the secret-free sign-in is by antgash, from [NuvioTVbeacon](https://github.com/antgash/NuvioTVbeacon) `b831005c5`.
+- **Drop when:** upstream signs in without a secret and uses the new host.
+
+## 3. App identity, version and update source
+
+- **For the user:** Encore installs beside Nuvio and offers its own updates.
+- **Values:** app id `io.github.stremeaudio.encore`; version `<nuvio>+personal.<n>`; version code `<nuvio code> x 100 + n`, with n from 1 to 99; updates from this repository's releases. Only the `full` release build is affected.
+- **Files:** the "Encore fork" block in `app/build.gradle.kts`, `updater/VersionUtils.kt`.
+- **Must stay true:** the app id never changes; a higher n always counts as newer; `+personal.n` is not a pre-release; the signing key never changes.
+- **Tests:** `VersionUtilsTest`, `ReleaseSelectorTest`.
+- **Credit:** based on antgash's NuvioTVbeacon `0f5b2903c`.
+
+## 4. Name and artwork
+
+- **Files:** only `app/src/fullRelease/res`, which overrides Nuvio's resources with the same names. No Nuvio file is changed.
+- **When porting:** look for new icon, banner or logo resources upstream that need an Encore version.
+- **Lettering:** Fredoka (SIL Open Font License).
+
+## Build settings
+
+Not in the repository: `local.properties` needs `NUVIO_SUPABASE_URL` and `NUVIO_SUPABASE_ANON_KEY` (Nuvio's public client values, see nuvio.tv/docs/server-api), `AVATAR_PUBLIC_BASE_URL`, `INTRODB_API_URL`, `TRAKT_CLIENT_ID` and the `DOVI_*` flags from `local.example.properties`.
