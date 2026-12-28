@@ -9,8 +9,9 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 - **For the user:** focusing a Continue Watching card shows the chosen MDBList ratings at the top of Home, as for other titles. An episode keeps its own IMDb score; the other scores are the show's.
 - **Why:** Nuvio displays `mdbListRatings` for these items but never fetches them.
 - **Files:** `ui/screens/home/ContinueWatchingRatings.kt` and `data/repository/MDBListRatingsForItem.kt` (ours), one line in `HomeViewModelContinueWatching.kt`, two in `ModernHomeModels.kt`.
-- **Must stay true:** nothing is requested when "Use Ratings on Hero" is off; a failed lookup never changes or delays the row beyond the lookup itself; all lookups start together so the loader batches them.
+- **Must stay true:** nothing is requested when "Use Ratings on Hero" is off; a failed or slow lookup never holds the row back for more than a few seconds or changes it; all lookups start together so the loader batches them.
 - **Tests:** `ModernHomeHeroRatingsTest`, `MDBListRepositoryTest`.
+- **Known limit:** turning the option on, or choosing other providers, reaches Continue Watching at the next progress change or restart.
 - **When porting:** `MDBListRatingsForItem.kt` copies the media type mapping and `ContinueWatchingRatings.kt` the on/off check, so compare them with upstream. In 1.2, check that adding ratings does not mark incomplete next-up items as done (`cwDiskSeededNextUpOverlayIds`).
 - **Drop when:** upstream fills `mdbListRatings` for Continue Watching.
 
@@ -22,6 +23,7 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 - **Must stay true:** no `client_secret` is sent when there is none; the PKCE verifier is saved and cleared with its device code, per profile; only OAuth routes use the new host.
 - **Tests:** `TraktOAuthRequestTest`, `TraktAuthServiceTest`. They need a non-blank `TRAKT_CLIENT_ID`; any dummy value works.
 - **Credit:** the secret-free sign-in is by antgash, from [NuvioTVbeacon](https://github.com/antgash/NuvioTVbeacon) `b831005c5`.
+- **Known limit, also upstream:** switching profiles while a token is being refreshed can save it to the wrong profile, because the profile is looked up again when writing.
 - **Drop when:** upstream signs in without a secret and uses the new host.
 
 ## 3. App identity, version and update source
@@ -29,7 +31,7 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 - **For the user:** Encore installs beside Nuvio and offers its own updates.
 - **Values:** app id `io.github.stremeaudio.encore`; version `<nuvio>+personal.<n>`; version code `<nuvio code> x 100 + n`, with n from 1 to 99; updates from this repository's releases. Only the `full` release build is affected.
 - **Files:** the "Encore fork" block in `app/build.gradle.kts`, `updater/VersionUtils.kt`.
-- **Must stay true:** the app id never changes; a higher n always counts as newer; `+personal.n` is not a pre-release; the signing key never changes.
+- **Must stay true:** the app id never changes; a higher n always counts as newer; `+personal.n` is not a pre-release; the signing key never changes; **the release tag equals the version name inside the APK**, otherwise the same update is offered again and again; a plain `1.1.1` is never published as the latest release, because Encore would rank it below its own builds and stop updating.
 - **Tests:** `VersionUtilsTest`, `ReleaseSelectorTest`.
 - **Credit:** based on antgash's NuvioTVbeacon `0f5b2903c`.
 
