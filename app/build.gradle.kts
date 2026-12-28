@@ -391,6 +391,55 @@ afterEvaluate {
     }
 }
 
+// Encore fork: the full release build has its own app id (installs beside official Nuvio), version and update source.
+// Kept here, not at the end of the file, because upstream 1.2 rewrites the end.
+// Bump encoreCheckedInBuild for another release on the same upstream version; CI overrides it with ENCORE_BUILD.
+val encoreCheckedInBuild = 1
+
+// Translated main strings beat an untranslated build-type string, so repeat the label for each of those locales.
+abstract class EncoreLabelTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val translations: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val target = outputDirectory.get().asFile
+        target.deleteRecursively()
+        translations.files.filter { "name=\"app_name\"" in it.readText() }.forEach {
+            target.resolve(it.parentFile.name).apply { mkdirs() }.resolve("encore_app_name.xml")
+                .writeText("<resources><string name=\"app_name\">Encore</string></resources>\n")
+        }
+    }
+}
+
+val encoreLabel = tasks.register<EncoreLabelTask>("generateEncoreLabel") {
+    translations.from(fileTree("src/main/res") { include("values-*/strings.xml") })
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("release").withFlavor("distribution" to "full")) { variant ->
+        val requested = providers.environmentVariable("ENCORE_BUILD").orNull?.takeIf { it.isNotBlank() }
+        val build = if (requested == null) encoreCheckedInBuild else requested.toIntOrNull()
+        // Above 99 the versionCode would run into the next upstream versionCode.
+        require(build != null && build in 1..99) { "ENCORE_BUILD must be a number from 1 to 99" }
+        val code = android.defaultConfig.versionCode!! * 100L + build
+        require(code < Int.MAX_VALUE) { "versionCode $code is too large" }
+
+        variant.applicationId.set("io.github.stremeaudio.encore")
+        variant.outputs.forEach {
+            it.versionName.set("${android.defaultConfig.versionName}+personal.$build")
+            it.versionCode.set(code.toInt())
+        }
+        variant.buildConfigFields?.put("GITHUB_OWNER", com.android.build.api.variant.BuildConfigField("String", "\"streme-audio\"", null))
+        variant.buildConfigFields?.put("GITHUB_REPO", com.android.build.api.variant.BuildConfigField("String", "\"NuvioTV\"", null))
+        variant.sources.res?.addGeneratedSourceDirectory(encoreLabel, EncoreLabelTask::outputDirectory)
+    }
+}
+
 composeCompiler {
     // Enable Compose compiler metrics for performance analysis
     metricsDestination = layout.buildDirectory.dir("compose_metrics")

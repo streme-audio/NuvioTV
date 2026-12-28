@@ -60,6 +60,18 @@ class ReleaseSelectorTest {
         assertEquals(listOf("1.1.0"), selected.map { it.tagName })
     }
 
+    @Test
+    fun `stable channel offers only a later personal build than the installed one`() {
+        val installed = "1.1.1+personal.1"
+        fun offered(vararg tags: String) = ReleaseSelector
+            .eligibleReleases(tags.map { release(it) }, UpdateChannel.STABLE)
+            .map { it.tagName }
+            .firstOrNull { VersionUtils.isRemoteNewer(it, installed) }
+
+        assertEquals("1.1.1+personal.2", offered("1.1.1", "1.1.1+personal.2", "1.1.1+personal.1"))
+        assertEquals(null, offered("1.1.1", "1.1.1+personal.1"))
+    }
+
     private fun release(
         tag: String,
         name: String = tag,
