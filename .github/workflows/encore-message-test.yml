@@ -1,0 +1,22 @@
+# Checks that a message from the GitHub Actions bot reaches the owner's phone and email.
+name: Encore message test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  message:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open a test issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Encore message test" \
+            --body "@$OWNER This is a test of whether this message reaches your phone. Nothing is wrong. You can close this issue."

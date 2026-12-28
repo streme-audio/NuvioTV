@@ -1,0 +1,240 @@
+# Builds, signs and optionally publishes Encore. See "Automatic builds" in FORK.md.
+name: Build Encore
+
+on:
+  workflow_dispatch:
+    inputs:
+      encore_build:
+        description: Encore build number (1-99), the n in +personal.n
+        required: true
+        type: string
+      publish:
+        description: Publish as the latest release
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: encore-build
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Runs Nuvio's and third-party code, so it gets no secrets.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      version_name: ${{ steps.collect.outputs.version_name }}
+    env:
+      CI_USE_DEBUG_SIGNING: "true"
+      ENCORE_BUILD: ${{ inputs.encore_build }}
+    steps:
+      - name: Check branch and build number
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/personal ]]; then
+            echo "::error::Encore is built from the personal branch only."
+            exit 1
+          fi
+          if [[ ! "$ENCORE_BUILD" =~ ^[1-9][0-9]?$ ]]; then
+            echo "::error::encore_build must be a whole number from 1 to 99."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # shortcut: NDK and CMake versions are copied from the build files, update when Nuvio changes them.
+      - name: Install the NDK and CMake
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "cmake;3.22.1"'
+
+      # Public client values only. local.dev.properties is not needed: debug builds fall back to these,
+      # and the unit tests use none of the settings that do not.
+      - name: Write local.properties
+        env:
+          NUVIO_SUPABASE_URL: ${{ vars.NUVIO_SUPABASE_URL }}
+          NUVIO_SUPABASE_ANON_KEY: ${{ vars.NUVIO_SUPABASE_ANON_KEY }}
+          AVATAR_PUBLIC_BASE_URL: ${{ vars.AVATAR_PUBLIC_BASE_URL }}
+          INTRODB_API_URL: ${{ vars.INTRODB_API_URL }}
+          TRAKT_CLIENT_ID: ${{ vars.TRAKT_CLIENT_ID }}
+        run: |
+          blank=()
+          for name in NUVIO_SUPABASE_URL NUVIO_SUPABASE_ANON_KEY AVATAR_PUBLIC_BASE_URL INTRODB_API_URL TRAKT_CLIENT_ID; do
+            value="${!name}"
+            if [[ -z "${value//[[:space:]]/}" || "$value" == *$'\n'* ]]; then
+              blank+=("$name")
+            else
+              printf '%s=%s\n' "$name" "$value" >> local.properties
+            fi
+          done
+          if (( ${#blank[@]} )); then
+            echo "::error::Repository variables blank or on several lines: ${blank[*]}"
+            exit 1
+          fi
+          printf '%s\n' \
+            DOVI_NATIVE_ENABLED=true \
+            DOVI_EXTRACTOR_HOOK_READY=true \
+            DOVI_ENABLE_REAL_LINK=true \
+            DOVI_LIBDOVI_PREBUILT_ROOT=DV7/libdovi >> local.properties
+
+      - name: Unit tests
+        run: |
+          ./gradlew :app:testFullDebugUnitTest \
+            --tests 'com.nuvio.tv.ui.screens.home.*' \
+            --tests 'com.nuvio.tv.data.mdblist.*' \
+            --tests 'com.nuvio.tv.data.repository.MDBListRepositoryTest' \
+            --tests 'com.nuvio.tv.data.repository.Trakt*' \
+            --tests 'com.nuvio.tv.updater.*' \
+            --stacktrace
+
+      - name: Build the release APK
+        run: ./gradlew :app:assembleFullRelease --stacktrace
+
+      - name: Collect the arm64 APK
+        id: collect
+        run: |
+          out=app/build/outputs/apk/full/release
+          version=$(jq -r '.elements[0].versionName' "$out/output-metadata.json")
+          mkdir "$RUNNER_TEMP/unsigned"
+          cp "$out/app-full-arm64-v8a-release.apk" "$RUNNER_TEMP/unsigned/app.apk"
+          echo "version_name=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encore-unsigned
+          path: ${{ runner.temp }}/unsigned/app.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  # Holds the signing key, so it runs no repository code: no checkout, no Gradle.
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: signing
+    permissions: {}
+    outputs:
+      version_name: ${{ steps.verify.outputs.version_name }}
+    env:
+      ENCORE_BUILD: ${{ inputs.encore_build }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: encore-unsigned
+          path: unsigned
+
+      - name: Find the newest build-tools
+        run: |
+          newest=$(printf '%s\n' "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          echo "BUILD_TOOLS=$newest" >> "$GITHUB_ENV"
+
+      - name: Sign
+        env:
+          ENCORE_KEYSTORE_BASE64: ${{ secrets.ENCORE_KEYSTORE_BASE64 }}
+          ENCORE_KEYSTORE_PASSWORD: ${{ secrets.ENCORE_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -z "$ENCORE_KEYSTORE_BASE64" || -z "$ENCORE_KEYSTORE_PASSWORD" ]]; then
+            echo "::error::The signing environment needs ENCORE_KEYSTORE_BASE64 and ENCORE_KEYSTORE_PASSWORD."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$ENCORE_KEYSTORE_BASE64" | base64 --decode --ignore-garbage > "$RUNNER_TEMP/encore.jks"
+          mkdir signed
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$RUNNER_TEMP/encore.jks" \
+            --ks-key-alias encore \
+            --ks-pass env:ENCORE_KEYSTORE_PASSWORD \
+            --key-pass env:ENCORE_KEYSTORE_PASSWORD \
+            --v4-signing-enabled false \
+            --out signed/app.apk \
+            unsigned/app.apk
+
+      - name: Delete the keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/encore.jks"
+
+      - name: Verify the signed APK
+        id: verify
+        env:
+          BUILT_VERSION: ${{ needs.build.outputs.version_name }}
+        run: |
+          # Public: the certificate of the Encore app already installed. Android accepts no other.
+          expected=ad61b6019d42c349192df5c6d6793b1aa37c27f55eae606f5f6ff6d48d97b818
+          certs=$("$BUILD_TOOLS/apksigner" verify --print-certs signed/app.apk)
+          actual=$(sed -n 's/.*certificate SHA-256 digest: \([0-9a-f]*\).*/\1/p' <<< "$certs" | sort -u)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Wrong signing certificate: $actual"
+            exit 1
+          fi
+
+          badging=$("$BUILD_TOOLS/aapt2" dump badging signed/app.apk)
+          pattern="package: name='([^']*)' versionCode='([0-9]+)' versionName='([^']*)'"
+          if [[ ! "$badging" =~ $pattern ]]; then
+            echo "::error::Could not read the package line of the APK."
+            exit 1
+          fi
+          app_id=${BASH_REMATCH[1]} code=${BASH_REMATCH[2]} version=${BASH_REMATCH[3]}
+          wanted="^[0-9]+\.[0-9]+\.[0-9]+\+personal\.${ENCORE_BUILD}$"
+          if [[ "$app_id" != io.github.stremeaudio.encore ]]; then
+            echo "::error::Wrong application id: $app_id"
+            exit 1
+          fi
+          if (( code % 100 != ENCORE_BUILD )) || [[ ! "$version" =~ $wanted || "$version" != "$BUILT_VERSION" ]]; then
+            echo "::error::Wrong version: $version ($code), asked for build $ENCORE_BUILD."
+            exit 1
+          fi
+
+          # No "+" in the file name: GitHub may rename special characters in asset names.
+          mv signed/app.apk "signed/encore-${version/+/-}-arm64-v8a.apk"
+          echo "version_name=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encore-signed
+          path: signed/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: sign
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: encore-signed
+          path: signed
+
+      # The tag must equal the version name in the APK, or the app offers the same update forever.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sign.outputs.version_name }}
+        run: |
+          # gh would silently reuse an existing tag and ignore --target. This lookup matches prefixes.
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -qxF "refs/tags/$TAG" <<< "$refs"; then
+            echo "::error::Tag $TAG already exists. Use a higher encore_build."
+            exit 1
+          fi
+          gh release create "$TAG" signed/*.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Encore $TAG" \
+            --notes "Encore $TAG, an unofficial build of NuvioTV." \
+            --latest

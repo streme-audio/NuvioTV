@@ -41,6 +41,16 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 - **When porting:** look for new icon, banner or logo resources upstream that need an Encore version.
 - **Lettering:** Fredoka (SIL Open Font License).
 
+## 5. Automatic builds
+
+- **For the user:** a new Encore version is built, signed and published on GitHub without the PC. Both workflows are started by hand.
+- **What they do:** "Build Encore" (`encore-build.yml`) runs the unit tests, builds the arm64 release APK, signs it, checks certificate, app id and version, and, only if `publish` is ticked, makes it the latest release. "Encore message test" (`encore-message-test.yml`) has the GitHub Actions bot open an issue that mentions the owner.
+- **Repository variables** (public values): `NUVIO_SUPABASE_URL`, `NUVIO_SUPABASE_ANON_KEY`, `AVATAR_PUBLIC_BASE_URL`, `INTRODB_API_URL`, `TRAKT_CLIENT_ID`.
+- **Secrets of the `signing` environment**, not of the repository: `ENCORE_KEYSTORE_BASE64`, `ENCORE_KEYSTORE_PASSWORD`.
+- **Must stay true:** the `signing` environment allows only the `personal` branch, otherwise a workflow on another branch could read the key. Set that up before adding the secrets or running a build (GitHub creates a missing environment without any limit). The build job never sees secrets; the signing job runs no repository code.
+- **Also needed:** `personal` as the default branch, Actions on, and Issues on for the message test.
+- **When porting:** delete whatever workflows Nuvio brings along, and compare the NDK and CMake versions, `DOVI_*` flags and test list with `encore-build.yml`.
+
 ## Build settings
 
 Not in the repository: `local.properties` needs `NUVIO_SUPABASE_URL` and `NUVIO_SUPABASE_ANON_KEY` (Nuvio's public client values, see nuvio.tv/docs/server-api), `AVATAR_PUBLIC_BASE_URL`, `INTRODB_API_URL`, `TRAKT_CLIENT_ID` and the `DOVI_*` flags from `local.example.properties`.
