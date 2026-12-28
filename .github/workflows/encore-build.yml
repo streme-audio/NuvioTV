@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       encore_build:
-        description: Encore build number (1-99), the n in +personal.n
+        description: n in +personal.n (1-99). Must be higher than the last release for this Nuvio version; 1 is used for 1.1.1.
         required: true
         type: string
       publish:
@@ -230,6 +230,20 @@ jobs:
           refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
           if grep -qxF "refs/tags/$TAG" <<< "$refs"; then
             echo "::error::Tag $TAG already exists. Use a higher encore_build."
+            exit 1
+          fi
+          # Installed apps only move forward. Only a 404 means there is no release yet.
+          if ! current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2> "$RUNNER_TEMP/latest.err"); then
+            if ! grep -qF '(HTTP 404)' "$RUNNER_TEMP/latest.err"; then
+              cat "$RUNNER_TEMP/latest.err" >&2
+              echo "::error::Could not read the latest release."
+              exit 1
+            fi
+            current=1.1.1+personal.1 # installed on the TV before the first release
+          fi
+          current=${current#v}
+          if [[ "$TAG" == "$current" || $(printf '%s\n' "$current" "$TAG" | sort -V | tail -n 1) != "$TAG" ]]; then
+            echo "::error::$TAG is not higher than $current, the latest release. Use a higher encore_build."
             exit 1
           fi
           gh release create "$TAG" signed/*.apk \
