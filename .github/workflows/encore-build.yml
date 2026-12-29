@@ -109,7 +109,7 @@ jobs:
             elif [[ "$publish" == true ]] && grep -qxF "$tag+personal.$number" <<< "$released"; then
               fail "$tag+personal.$number is already released. Use a higher encore_build."
             elif [[ $mode == merged && "$missing" != 0 ]]; then
-              fail "The repair of Nuvio $tag was not merged with 'Create a merge commit', so personal lacks Nuvio's history. Undo that commit on personal and merge branch encore-repair/$tag again."
+              fail "Personal lacks the history of Nuvio $tag. If the repair was merged with squash or rebase, undo that on personal and merge branch encore-repair/$tag with 'Create a merge commit'. If it was a merge commit, the next daily check publishes it."
             elif [[ $mode == daily && $issue == true ]]; then
               skip "Nuvio $tag was already tried, see its issue."
             elif [[ "$missing" == 0 ]]; then
