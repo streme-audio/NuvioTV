@@ -17,17 +17,16 @@ on:
         description: Publish as the latest release
         type: boolean
         default: false
-  # Merging a repair publishes it. Not "pull_request": GitHub checks the signing environment's branch limit against
-  # refs/pull/n/merge for that event, and against the default branch for this one. No pull request code runs unless merged.
-  pull_request_target:
-    types: [closed]
+  # The owner's merge of a repair is a push to personal, and that publishes it. Any other push stops in "check".
+  push:
     branches: [personal]
 
 permissions: {}
 
-# Other closed pull requests stay out of the queue: a waiting run is dropped when a newer one arrives.
+# GitHub drops a waiting run when a newer one arrives. If that hits the run of a merged repair, the newer push or the
+# next daily check publishes it: both look at what personal contains, not at who started them.
 concurrency:
-  group: ${{ (github.event_name != 'pull_request_target' || github.event.pull_request.merged) && 'encore-build' || github.run_id }}
+  group: encore-build
   cancel-in-progress: false
 
 defaults:
@@ -37,10 +36,6 @@ defaults:
 jobs:
   # Decides what to build. Values from outside are checked here before anything uses them.
   check:
-    if: >-
-      ${{ github.event_name != 'pull_request_target' || (github.event.pull_request.merged
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && startsWith(github.event.pull_request.head.ref, 'encore-repair/')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -61,7 +56,6 @@ jobs:
           ENCORE_BUILD: ${{ inputs.encore_build }}
           NUVIO_TAG: ${{ inputs.nuvio_tag }}
           PUBLISH: ${{ inputs.publish }}
-          MERGED_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           fail() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "::error::$1"; exit 1; }
           skip() { build=false; echo "::notice::$1"; }
@@ -70,7 +64,7 @@ jobs:
           build=true repair=false tag=$NUVIO_TAG sha='' number=${ENCORE_BUILD:-1} publish=$PUBLISH
           case "$GITHUB_EVENT_NAME" in
             schedule) mode=daily ;;
-            pull_request_target) mode=merged tag=${MERGED_BRANCH#encore-repair/} publish=true ;;
+            push) mode=push ;;
             *)
               mode=manual
               if [[ -z "$NUVIO_TAG$ENCORE_BUILD" ]]; then
@@ -79,7 +73,7 @@ jobs:
               fi
               ;;
           esac
-          if [[ $mode == daily ]]; then
+          if [[ $mode != manual ]]; then
             tag=$(gh api repos/NuvioMedia/NuvioTV/releases/latest --jq .tag_name)
             [[ "$tag" =~ $stable ]] || fail "Nuvio's latest release tag is not x.y.z."
             publish=true
@@ -87,9 +81,7 @@ jobs:
           [[ "$number" =~ ^[1-9][0-9]?$ ]] || fail "encore_build must be a whole number from 1 to 99."
           [[ -z "$tag" || "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || fail "The Nuvio tag must be x.y.z or x.y.z-beta.n."
 
-          if [[ $mode == merged && ! "$tag" =~ $stable ]]; then
-            skip "$tag was a test, so nothing is published."
-          elif [[ -n "$tag" ]]; then
+          if [[ -n "$tag" ]]; then
             [[ "$tag" =~ $stable || "$publish" != true ]] || fail "A beta cannot be published. Run it again with publish off."
             sha=$(gh api "repos/NuvioMedia/NuvioTV/commits/tags/$tag" --jq .sha)
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "Could not find the commit of Nuvio $tag."
@@ -108,8 +100,8 @@ jobs:
               skip "Nuvio $tag is already released."
             elif [[ "$publish" == true ]] && grep -qxF "$tag+personal.$number" <<< "$released"; then
               fail "$tag+personal.$number is already released. Use a higher encore_build."
-            elif [[ $mode == merged && "$missing" != 0 ]]; then
-              fail "Personal lacks the history of Nuvio $tag. If the repair was merged with squash or rebase, undo that on personal and merge branch encore-repair/$tag with 'Create a merge commit'. If it was a merge commit, the next daily check publishes it."
+            elif [[ $mode == push && "$missing" != 0 ]]; then
+              skip "Personal does not contain Nuvio $tag, so there is nothing to publish. Merging it is up to the daily check."
             elif [[ $mode == daily && $issue == true ]]; then
               skip "Nuvio $tag was already tried, see its issue."
             elif [[ "$missing" == 0 ]]; then
@@ -726,7 +718,7 @@ jobs:
           others=$(grep -ivE '^"?app/src/[^/]*test[^/]*/' <<< "$changed" || true)
 
           title="Encore with Nuvio $NUVIO_TAG (repaired)" draft=false
-          after="**Merging this publishes $NUVIO_TAG+personal.1.** If you do not want it, close this and leave the branch; deleting the branch allows a new attempt."
+          after="**Merging this publishes $NUVIO_TAG+personal.1**, unless Nuvio has a newer release by then: the next daily check then builds that one on top of this. If you do not want it, close this and leave the branch; deleting the branch allows a new attempt."
           if [[ "$NUVIO_TAG" == *-beta.* ]]; then
             title="TEST, do not merge: Nuvio $NUVIO_TAG" draft=true
             after="**This is a test, do not merge it.** It is never published. Close it and delete the branch when done."
@@ -772,7 +764,7 @@ jobs:
     # does not count as failed, so its missing version tells. A failed check by hand is seen on the spot.
     if: >-
       ${{ !cancelled() && needs.propose.result != 'success'
-      && ((needs.check.result != 'success' && needs.check.result != 'skipped' && github.event_name != 'workflow_dispatch')
+      && ((needs.check.result != 'success' && github.event_name != 'workflow_dispatch')
       || (needs.check.outputs.build == 'true' && needs.check.outputs.nuvio_tag != ''
       && (needs.build.outputs.version_name == '' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')))) }}
     runs-on: ubuntu-latest
@@ -803,9 +795,9 @@ jobs:
           numbers=$(TITLE=$title gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&labels=encore-update&per_page=100" \
             --jq '.[] | select(.title == env.TITLE and (.state == "open" or env.NUVIO_TAG != "")) | .number')
           number=${numbers%%$'\n'*}
-          # The owner waits for a merged repair or a build to publish, so that gets a comment. The daily check gets here
-          # with an existing issue only when the check itself fails again, which would be a message every day.
-          if [[ -n "$number" && "$GITHUB_EVENT_NAME" != pull_request_target && "$PUBLISH" != true ]]; then
+          # The owner waits for the result of a push or of a build to publish, so that gets a comment. The daily check gets
+          # here with an existing issue only when the check itself fails again, which would be a message every day.
+          if [[ -n "$number" && "$GITHUB_EVENT_NAME" != push && "$PUBLISH" != true ]]; then
             echo "Issue $number already says so."
             exit 0
           fi
