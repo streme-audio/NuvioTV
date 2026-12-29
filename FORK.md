@@ -41,6 +41,7 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 - **When porting:** look for new icon, banner or logo resources upstream that need an Encore version.
 - **Logo:** Nuvio's play mark, redrawn, with an echo of its outline to the right to show that Encore is a fork. The echo is coral; the colour themes use a matching tint. The wordmark images are 1328x344, wider than Nuvio's 1085x344, because the app sizes them by height.
 - **Lettering:** drawn for Encore to match Nuvio's; no font is used.
+- **Repository page:** GitHub shows `.github/README.md` instead of Nuvio's `README.md`, which stays unchanged.
 
 ## 5. Automatic builds
 
