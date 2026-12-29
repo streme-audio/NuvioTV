@@ -1,4 +1,5 @@
-# Builds, signs and publishes Encore, and looks daily for a new Nuvio release. See "Automatic builds" in FORK.md.
+# Builds, signs and publishes Encore, looks daily for a new Nuvio release, and lets Claude repair an update that fails.
+# See "Automatic builds" in FORK.md. Steps marked with & are used again further down, where they are called with *.
 name: Build Encore
 
 on:
@@ -7,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       encore_build:
-        description: n in +personal.n (1-99), higher than the last release for this Nuvio version. May be left empty (1) only with a Nuvio tag.
+        description: n in +personal.n (1-99), higher than the last release for this Nuvio version. Empty means 1 with a Nuvio tag. Leave both empty and tick publish to run the daily check.
         type: string
       nuvio_tag:
         description: "Test: merge this Nuvio tag first (x.y.z or x.y.z-beta.n; a beta cannot be published)"
@@ -16,11 +17,17 @@ on:
         description: Publish as the latest release
         type: boolean
         default: false
+  # Merging a repair publishes it. Not "pull_request": GitHub checks the signing environment's branch limit against
+  # refs/pull/n/merge for that event, and against the default branch for this one. No pull request code runs unless merged.
+  pull_request_target:
+    types: [closed]
+    branches: [personal]
 
 permissions: {}
 
+# Other closed pull requests stay out of the queue: a waiting run is dropped when a newer one arrives.
 concurrency:
-  group: encore-build
+  group: ${{ (github.event_name != 'pull_request_target' || github.event.pull_request.merged) && 'encore-build' || github.run_id }}
   cancel-in-progress: false
 
 defaults:
@@ -30,15 +37,22 @@ defaults:
 jobs:
   # Decides what to build. Values from outside are checked here before anything uses them.
   check:
+    if: >-
+      ${{ github.event_name != 'pull_request_target' || (github.event.pull_request.merged
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && startsWith(github.event.pull_request.head.ref, 'encore-repair/')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     outputs:
       build: ${{ steps.decide.outputs.build }}
+      repair: ${{ steps.decide.outputs.repair }}
       nuvio_tag: ${{ steps.decide.outputs.nuvio_tag }}
+      nuvio_sha: ${{ steps.decide.outputs.nuvio_sha }}
       encore_build: ${{ steps.decide.outputs.encore_build }}
       publish: ${{ steps.decide.outputs.publish }}
+      reason: ${{ steps.decide.outputs.reason }}
     steps:
       - name: Decide what to build
         id: decide
@@ -47,39 +61,75 @@ jobs:
           ENCORE_BUILD: ${{ inputs.encore_build }}
           NUVIO_TAG: ${{ inputs.nuvio_tag }}
           PUBLISH: ${{ inputs.publish }}
+          MERGED_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
-          fail() { echo "::error::$1"; exit 1; }
+          fail() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "::error::$1"; exit 1; }
+          skip() { build=false; echo "::notice::$1"; }
           [[ "$GITHUB_REF" == refs/heads/personal ]] || fail "Encore is built from the personal branch only."
           stable='^[0-9]+\.[0-9]+\.[0-9]+$'
-          build=true
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+          build=true repair=false tag=$NUVIO_TAG sha='' number=${ENCORE_BUILD:-1} publish=$PUBLISH
+          case "$GITHUB_EVENT_NAME" in
+            schedule) mode=daily ;;
+            pull_request_target) mode=merged tag=${MERGED_BRANCH#encore-repair/} publish=true ;;
+            *)
+              mode=manual
+              if [[ -z "$NUVIO_TAG$ENCORE_BUILD" ]]; then
+                [[ "$PUBLISH" == true ]] || fail "Give a build number or a Nuvio tag, or tick publish to run the daily check."
+                mode=daily
+              fi
+              ;;
+          esac
+          if [[ $mode == daily ]]; then
             tag=$(gh api repos/NuvioMedia/NuvioTV/releases/latest --jq .tag_name)
             [[ "$tag" =~ $stable ]] || fail "Nuvio's latest release tag is not x.y.z."
-            number=1 publish=true
-            releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
-            issues=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&labels=encore-update&per_page=100" --jq '.[].title')
-            if grep -qE "^${tag//./\\.}\+personal\.[0-9]+$" <<< "$releases"; then
-              build=false
-              echo "::notice::Nuvio $tag is already released."
-            elif grep -qxF "Encore update to $tag failed" <<< "$issues"; then
-              build=false
-              echo "::notice::Nuvio $tag was already tried, see its issue."
-            fi
-          else
-            tag=$NUVIO_TAG number=$ENCORE_BUILD publish=$PUBLISH
-            if [[ -n "$tag" ]]; then
-              [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || fail "nuvio_tag must be x.y.z or x.y.z-beta.n."
-              [[ "$tag" =~ $stable || "$publish" != true ]] || fail "A beta cannot be published. Run it again with publish off."
-              number=${number:-1}
-            fi
-            [[ "$number" =~ ^[1-9][0-9]?$ ]] || fail "encore_build must be a whole number from 1 to 99."
+            publish=true
           fi
-          printf '%s\n' "build=$build" "nuvio_tag=$tag" "encore_build=$number" "publish=$publish" >> "$GITHUB_OUTPUT"
+          [[ "$number" =~ ^[1-9][0-9]?$ ]] || fail "encore_build must be a whole number from 1 to 99."
+          [[ -z "$tag" || "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || fail "The Nuvio tag must be x.y.z or x.y.z-beta.n."
+
+          if [[ $mode == merged && ! "$tag" =~ $stable ]]; then
+            skip "$tag was a test, so nothing is published."
+          elif [[ -n "$tag" ]]; then
+            [[ "$tag" =~ $stable || "$publish" != true ]] || fail "A beta cannot be published. Run it again with publish off."
+            sha=$(gh api "repos/NuvioMedia/NuvioTV/commits/tags/$tag" --jq .sha)
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "Could not find the commit of Nuvio $tag."
+            # 0 when personal already contains this Nuvio version, as it does after a merged repair.
+            missing=$(gh api "repos/$GITHUB_REPOSITORY/compare/NuvioMedia:$tag...$GITHUB_SHA?per_page=1" --jq .behind_by)
+            releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+            released=$(grep -E "^${tag//./\\.}\+personal\.[0-9]+$" <<< "$releases" || true)
+            issues=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&labels=encore-update&per_page=100" --jq '.[].title')
+            # An open repair pull request always has its branch. This lookup matches prefixes.
+            branches=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/encore-repair/$tag" --jq '.[].ref')
+            issue=false branch=false
+            if grep -qxF "Encore update to $tag failed" <<< "$issues"; then issue=true; fi
+            if grep -qxF "refs/heads/encore-repair/$tag" <<< "$branches"; then branch=true; fi
+
+            if [[ $mode != manual && -n "$released" ]]; then
+              skip "Nuvio $tag is already released."
+            elif [[ "$publish" == true ]] && grep -qxF "$tag+personal.$number" <<< "$released"; then
+              fail "$tag+personal.$number is already released. Use a higher encore_build."
+            elif [[ $mode == merged && "$missing" != 0 ]]; then
+              fail "The repair of Nuvio $tag was not merged with 'Create a merge commit', so personal lacks Nuvio's history. Undo that commit on personal and merge branch encore-repair/$tag again."
+            elif [[ $mode == daily && $issue == true ]]; then
+              skip "Nuvio $tag was already tried, see its issue."
+            elif [[ "$missing" == 0 ]]; then
+              echo "Personal already contains Nuvio $tag."
+            elif [[ $mode == daily && $branch == true ]]; then
+              skip "A repair for Nuvio $tag already exists, see its pull request."
+            elif [[ $issue == true || $branch == true ]]; then
+              echo "::notice::Nuvio $tag was already tried, so a failure is not repaired."
+            elif [[ ! "$tag" =~ $stable || ( "$publish" == true && "$number" == 1 ) ]]; then
+              repair=true # a merged repair is always published as +personal.1
+            fi
+          fi
+          printf '%s\n' "build=$build" "repair=$repair" "nuvio_tag=$tag" "nuvio_sha=$sha" "encore_build=$number" "publish=$publish" >> "$GITHUB_OUTPUT"
 
   # Runs Nuvio's and third-party code, so it gets no secrets.
   build:
     needs: check
     if: ${{ needs.check.outputs.build == 'true' }}
+    # GitHub mails the owner about every failed run. While a repair may still follow, that is too early.
+    continue-on-error: ${{ needs.check.outputs.repair == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -87,13 +137,16 @@ jobs:
     outputs:
       version_name: ${{ steps.collect.outputs.version_name }}
       conflicts: ${{ steps.merge.outputs.conflicts }}
-    env:
+      log: ${{ steps.log.outputs.artifact-id }}
+    env: &build-env
       CI_USE_DEBUG_SIGNING: "true"
       ENCORE_BUILD: ${{ needs.check.outputs.encore_build }}
       NUVIO_TAG: ${{ needs.check.outputs.nuvio_tag }}
+      NUVIO_SHA: ${{ needs.check.outputs.nuvio_sha }}
     steps:
       # Not actions/checkout: its credential cleanup fails on Nuvio's libmpv-android entry, a submodule without a URL.
-      - name: Fetch the code
+      - &fetch
+        name: Fetch the code
         run: |
           git init -q .
           # A merge needs the whole history. Not a partial clone: git then fails to fetch some files during the merge.
@@ -102,56 +155,62 @@ jobs:
           git fetch -q --no-tags "${depth[@]}" "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
 
-      # Nothing is pushed. .github/ stays as on personal; any other clash stops the build.
-      - name: Merge the Nuvio tag
+      # Nothing is pushed. .github/ and .claude/ stay as on personal; any other clash stops the build,
+      # except in the repair job, which gets the files with the clash markers in them.
+      - &merge
+        name: Merge the Nuvio tag
         id: merge
         if: ${{ needs.check.outputs.nuvio_tag != '' }}
         run: |
-          git fetch -q --no-tags https://github.com/NuvioMedia/NuvioTV.git "refs/tags/$NUVIO_TAG"
-          theirs=$(git rev-parse 'FETCH_HEAD^{commit}')
-          if git merge-base --is-ancestor "$theirs" HEAD; then
+          git fetch -q --no-tags https://github.com/NuvioMedia/NuvioTV.git "$NUVIO_SHA"
+          if git merge-base --is-ancestor "$NUVIO_SHA" HEAD; then
             echo "Nuvio $NUVIO_TAG is already included."
             exit 0
           fi
           git config user.name "Encore build"
           git config user.email build@invalid
-          git merge -q --no-ff --no-commit "$theirs" || true
+          git merge -q --no-ff --no-commit "$NUVIO_SHA" || true
           if ! git rev-parse -q --verify MERGE_HEAD > /dev/null; then
             echo "::error::Git could not merge Nuvio $NUVIO_TAG."
             exit 1
           fi
-          git rm -rqf --ignore-unmatch .github
-          git checkout -q HEAD -- .github
+          git rm -rqf --ignore-unmatch .github .claude
+          git checkout -q HEAD -- .github .claude
           conflicts=$(git diff --name-only --diff-filter=U)
           if [[ -n "$conflicts" ]]; then
             end=$(openssl rand -hex 16)
             printf '%s\n' "conflicts<<$end" "$conflicts" "$end" >> "$GITHUB_OUTPUT"
             echo "::error::Nuvio $NUVIO_TAG clashes with Encore in these files:"
             printf '%s\n' "$conflicts"
+            if [[ "$GITHUB_JOB" == repair ]]; then exit 0; fi
             exit 1
           fi
           git commit -q -m "Merge Nuvio $NUVIO_TAG"
 
       # Nuvio 1.2 and later keep these libraries outside git; the script checks their hashes.
-      - name: Fetch Nuvio's prebuilt libraries
+      - &prebuilts
+        name: Fetch Nuvio's prebuilt libraries
         run: |
           if [[ -f native/usenet/scripts/fetch_prebuilts.py ]]; then
             python3 native/usenet/scripts/fetch_prebuilts.py
             python3 native/usenet/scripts/check_prebuilts.py
           fi
 
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - &java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
       # shortcut: NDK and CMake versions are copied from the build files, update when Nuvio changes them.
-      - name: Install the NDK and CMake
+      - &ndk
+        name: Install the NDK and CMake
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "cmake;3.22.1"'
 
       # Public client values only. local.dev.properties is not needed: debug builds fall back to these,
       # and the unit tests use none of the settings that do not.
-      - name: Write local.properties
+      - &properties
+        name: Write local.properties
         env:
           NUVIO_SUPABASE_URL: ${{ vars.NUVIO_SUPABASE_URL }}
           NUVIO_SUPABASE_ANON_KEY: ${{ vars.NUVIO_SUPABASE_ANON_KEY }}
@@ -178,7 +237,9 @@ jobs:
             DOVI_ENABLE_REAL_LINK=true \
             DOVI_LIBDOVI_PREBUILT_ROOT=DV7/libdovi >> local.properties
 
-      - name: Unit tests
+      - &tests
+        name: Unit tests
+        id: tests
         run: |
           ./gradlew :app:testFullDebugUnitTest \
             --tests 'com.nuvio.tv.ui.screens.home.*' \
@@ -186,10 +247,23 @@ jobs:
             --tests 'com.nuvio.tv.data.repository.MDBListRepositoryTest' \
             --tests 'com.nuvio.tv.data.repository.Trakt*' \
             --tests 'com.nuvio.tv.updater.*' \
-            --stacktrace
+            --stacktrace 2>&1 | tee -a "$RUNNER_TEMP/build.log"
 
-      - name: Build the release APK
-        run: ./gradlew :app:assembleFullRelease --stacktrace
+      - &apk
+        name: Build the release APK
+        id: apk
+        run: ./gradlew :app:assembleFullRelease --stacktrace 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+
+      # Only a clash or this log starts a repair, so not a runner or network problem before Gradle.
+      - name: Keep the log for the repair
+        id: log
+        if: ${{ failure() && (steps.tests.conclusion == 'failure' || steps.apk.conclusion == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encore-build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Collect the arm64 APK
         id: collect
@@ -210,6 +284,8 @@ jobs:
   # Holds the signing key, so it runs no repository code: no checkout, no Gradle.
   sign:
     needs: [check, build]
+    # Not the job's result: with continue-on-error a failed build may count as a success.
+    if: ${{ needs.build.outputs.version_name != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: signing
@@ -356,13 +432,247 @@ jobs:
             --notes-file "$RUNNER_TEMP/notes.md" \
             --latest
 
-  # One issue per Nuvio version; the daily check does not try that version again while it exists.
-  report:
-    needs: [check, build, sign, publish]
-    # "cancelled" covers a job that timed out; a run cancelled by hand is left alone.
+  # Claude (Opus) resolves the clash or the failed build, once per Nuvio version. This job also runs Nuvio's code,
+  # so the Claude token is all it holds and its result is trusted by no one: "verify" checks it.
+  repair:
+    needs: [check, build]
     if: >-
-      ${{ !cancelled() && needs.check.outputs.build == 'true' && needs.check.outputs.nuvio_tag != ''
-      && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+      ${{ !cancelled() && needs.check.outputs.repair == 'true'
+      && (needs.build.outputs.conflicts != '' || needs.build.outputs.log != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    environment: repair
+    permissions:
+      contents: read
+    outputs:
+      report: ${{ steps.claude.outputs.report }}
+    env: *build-env
+    steps:
+      - *fetch
+      - *merge
+      - *prebuilts
+      - *java
+      - *ndk
+      - *properties
+
+      - name: Fetch the log of the failed build
+        if: ${{ needs.build.outputs.log != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: encore-build-log
+          path: ${{ runner.temp }}/repair
+
+      # The version is pinned; Opus 5.6 needs 2.1.354 or later. bubblewrap keeps the token out of reach of the
+      # commands Claude starts, and Ubuntu 24.04 blocks it unless this setting is changed.
+      - name: Install Claude Code
+        run: |
+          npm install --prefix "$RUNNER_TEMP/claude" --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code@2.1.358
+          node "$RUNNER_TEMP/claude/node_modules/@anthropic-ai/claude-code/install.cjs"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap socat
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev true
+
+      - name: Let Claude repair it
+        id: claude
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CONFLICTS: ${{ needs.build.outputs.conflicts }}
+          DISABLE_UPDATES: "1"
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+          CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1"
+          CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1"
+          # One hour, longer than a release build.
+          BASH_DEFAULT_TIMEOUT_MS: "3600000"
+          BASH_MAX_TIMEOUT_MS: "3600000"
+          CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "3600000"
+        run: |
+          report() {
+            local end
+            end=$(openssl rand -hex 16)
+            printf '%s\n' "report<<$end" "${1:0:20000}" "$end" >> "$GITHUB_OUTPUT"
+          }
+          stop() { report "$1"; echo "::error::The repair did not succeed, see the report in the issue."; exit 1; }
+          [[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]] || stop "The repair agent did not run: the repair environment has no CLAUDE_CODE_OAUTH_TOKEN."
+
+          input=$RUNNER_TEMP/repair out=$RUNNER_TEMP/claude/out
+          mkdir -p "$input" "$out"
+          if [[ -n "$CONFLICTS" ]]; then printf '%s\n' "$CONFLICTS" > "$input/clashes.txt"; fi
+          # The instructions come from personal, never from the merged files. Without the header between the two "---".
+          git show "$GITHUB_SHA:.claude/agents/fork-repair.md" | awk 'n > 1; /^---$/ { n++ }' > "$out/instructions.md"
+
+          code=0
+          # On standard input: --allowedTools and others would take a prompt behind them for one more value.
+          printf '%s\n' "Nuvio $NUVIO_TAG (commit $NUVIO_SHA) was merged into Encore's personal branch (commit $GITHUB_SHA)." \
+            "What went wrong is in $input: clashes.txt lists the clashing files, build.log is the failed build. Only what applies is there." \
+            "Repair it according to your instructions." |
+            timeout 240m "$RUNNER_TEMP/claude/node_modules/.bin/claude" -p \
+              --model claude-opus-5-6 --effort high --output-format json --max-turns 200 \
+              --permission-mode dontAsk --permission-prompts none \
+              --setting-sources user --strict-mcp-config --disable-slash-commands \
+              --tools "Read,Edit,Write,Grep,Glob,Bash" \
+              --allowedTools "Read,Edit(*),Write(*),Grep,Glob,Bash(./gradlew *),Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git blame *)" \
+              --disallowedTools "WebFetch,WebSearch,mcp__*" \
+              --add-dir "$input" \
+              --append-system-prompt-file "$out/instructions.md" \
+              > "$out/result.json" 2> "$out/errors.txt" || code=$?
+          jq '{subtype, is_error, num_turns, duration_ms, permission_denials}' "$out/result.json" || true
+          text=$(jq -r '.result // empty' "$out/result.json" || true)
+          # A failed sign-in or a reached limit can still say "success", so is_error decides.
+          if [[ $code != 0 ]] || ! jq -e '.is_error == false' "$out/result.json" > /dev/null; then
+            if [[ $code == 124 ]]; then text="It ran out of time (4 hours)."; fi
+            stop "The repair agent did not finish (exit code $code): ${text:-$(tail -c 2000 "$out/errors.txt")}"
+          fi
+          grep -qx 'RESULT: REPAIRED' <<< "$text" || stop "${text:-The repair agent gave no report.}"
+          report "$text"
+
+      # A merge commit with both parents; the bundle holds only what the two sides do not have.
+      - name: Pack the result
+        run: |
+          git add -A
+          commit=$(git commit-tree "$(git write-tree)" -p "$GITHUB_SHA" -p "$NUVIO_SHA" -m "Repair for Nuvio $NUVIO_TAG")
+          git update-ref refs/heads/repair "$commit"
+          git bundle create -q "$RUNNER_TEMP/repair.bundle" refs/heads/repair "^$GITHUB_SHA" "^$NUVIO_SHA"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encore-repair
+          path: ${{ runner.temp }}/repair.bundle
+          if-no-files-found: error
+          retention-days: 7
+
+  # No secrets and no Claude. Reads the forbidden changes from Git before any of the repaired code runs.
+  verify:
+    needs: [check, repair]
+    # Without !cancelled() this job is skipped, because the build before the repair failed.
+    if: ${{ !cancelled() && needs.repair.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      tree: ${{ steps.guard.outputs.tree }}
+      reason: ${{ steps.guard.outputs.reason }}
+    env: *build-env
+    steps:
+      - *fetch
+
+      - &repaired
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: encore-repair
+          path: ${{ runner.temp }}/result
+
+      - name: Check for forbidden changes
+        id: guard
+        run: |
+          git fetch -q --no-tags https://github.com/NuvioMedia/NuvioTV.git "$NUVIO_SHA"
+          git -c fetch.fsckObjects=true fetch -q --no-tags "$RUNNER_TEMP/result/repair.bundle" refs/heads/repair
+          result=$(git rev-parse FETCH_HEAD)
+          python3 -I .github/encore/test_repair_guard.py
+          if ! reason=$(python3 -I .github/encore/repair_guard.py "$GITHUB_SHA" "$NUVIO_SHA" "$result" 2>&1); then
+            end=$(openssl rand -hex 16)
+            printf '%s\n' "reason<<$end" "${reason:0:5000}" "$end" >> "$GITHUB_OUTPUT"
+            printf '%s\n' "::error::The repair was refused:" "$reason"
+            exit 1
+          fi
+          echo "tree=$(git rev-parse "$result^{tree}")" >> "$GITHUB_OUTPUT"
+          git checkout -q "$result"
+
+      - *prebuilts
+      - *java
+      - *ndk
+      - *properties
+      - *tests
+      - *apk
+
+  # A fixed script with write access, so it runs no code from the repository. It cannot change personal itself.
+  propose:
+    needs: [check, build, repair, verify]
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      reason: ${{ steps.propose.outputs.reason }}
+    steps:
+      - *repaired
+
+      - name: Open the pull request
+        id: propose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          NUVIO_TAG: ${{ needs.check.outputs.nuvio_tag }}
+          NUVIO_SHA: ${{ needs.check.outputs.nuvio_sha }}
+          TREE: ${{ needs.verify.outputs.tree }}
+          CONFLICTS: ${{ needs.build.outputs.conflicts }}
+          REPORT: ${{ needs.repair.outputs.report }}
+        run: |
+          fail() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "::error::$1"; exit 1; }
+          repo=https://github.com/$GITHUB_REPOSITORY.git branch=encore-repair/$NUVIO_TAG
+          git init -q work
+          cd work
+          git fetch -q --no-tags "$repo" refs/heads/personal
+          [[ "$(git rev-parse FETCH_HEAD)" == "$GITHUB_SHA" ]] || fail "The personal branch changed during the repair, so it no longer fits."
+          git fetch -q --no-tags https://github.com/NuvioMedia/NuvioTV.git "$NUVIO_SHA"
+          git -c fetch.fsckObjects=true fetch -q --no-tags "$RUNNER_TEMP/result/repair.bundle" refs/heads/repair
+          [[ -n "$TREE" && "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$TREE" ]] || fail "The repair is not the one that was tested."
+
+          git config user.name "Encore build"
+          git config user.email build@invalid
+          commit=$(git commit-tree "$TREE" -p "$GITHUB_SHA" -p "$NUVIO_SHA" -m "Merge Nuvio $NUVIO_TAG, repaired")
+          # What Claude changed, from Git and not from its report. Git's own merge exits with 1 when files clash.
+          merged=$(git merge-tree --write-tree --no-messages "$GITHUB_SHA" "$NUVIO_SHA" || true)
+          changed=$(git diff --name-only "${merged%%$'\n'*}" "$TREE" -- . ':!.github' ':!.claude')
+
+          title="Encore with Nuvio $NUVIO_TAG (repaired)" draft=false
+          after="**Merging this publishes $NUVIO_TAG+personal.1.** Choose \"Create a merge commit\", not squash or rebase: the build needs Nuvio's history. If you do not want it, close this and leave the branch; deleting the branch allows a new attempt."
+          if [[ "$NUVIO_TAG" == *-beta.* ]]; then
+            title="TEST, do not merge: Nuvio $NUVIO_TAG" draft=true
+            after="**This is a test, do not merge it.** It is never published. Close it and delete the branch when done."
+          fi
+          if [[ -n "$CONFLICTS" ]]; then
+            what=$'Clashing files:\n'$CONFLICTS
+          else
+            what="Nothing clashed, but the tests or the release build failed."
+          fi
+          # Without backticks nothing can leave a code block, and nothing inside one mentions anyone.
+          block() { local text=${1//\`/\'}; printf '%s\n' '```text' "${text:0:$2}" '```' ""; }
+          {
+            printf '%s\n' "@$OWNER The update to Nuvio $NUVIO_TAG did not work by itself. Claude repaired it, and the repair passed." "" "$after" "" "### What went wrong" ""
+            block "$what" 5000
+            printf '%s\n' "### Files Claude changed" ""
+            block "$changed" 5000
+            printf '%s\n' "### Claude's report" "" "Written by the repair agent, so not checked. It says what to look at on the TV." ""
+            block "$REPORT" 20000
+            printf '%s\n' "### Checked in a separate job" "" \
+              "- No forbidden changes: workflows, agent instructions, FORK.md, signing, app id, version, update source, removed or ignored tests." \
+              "- The unit tests and the release build passed: [the run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)." "" \
+              "After updating, check on the TV: ratings when a Continue Watching card has focus, the Trakt connection, playback of one title, and the version shown in the app."
+          } > ../body.md
+
+          # The token goes from the environment to Git and is not stored. The lease refuses a branch that already exists.
+          # shellcheck disable=SC2016
+          git -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' \
+            push -q --force-with-lease="refs/heads/$branch:" "$repo" "$commit:refs/heads/$branch" ||
+            fail "Could not push the branch $branch."
+          gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="$title" -f head="$branch" -f base=personal \
+            -F draft="$draft" -F body=@../body.md --jq .html_url || fail "Could not open the pull request for the branch $branch."
+
+  # One issue per Nuvio version; the daily check does not try that version again while it exists.
+  # After a successful repair the pull request is the only message.
+  report:
+    needs: [check, build, sign, publish, repair, verify, propose]
+    # "cancelled" covers a job that timed out; a run cancelled by hand is left alone. A build that may be repaired
+    # does not count as failed, so its missing version tells. A failed check by hand is seen on the spot.
+    if: >-
+      ${{ !cancelled() && needs.propose.result != 'success'
+      && ((needs.check.result != 'success' && needs.check.result != 'skipped' && github.event_name != 'workflow_dispatch')
+      || (needs.check.outputs.build == 'true' && needs.check.outputs.nuvio_tag != ''
+      && (needs.build.outputs.version_name == '' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -375,24 +685,34 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           NUVIO_TAG: ${{ needs.check.outputs.nuvio_tag }}
           CONFLICTS: ${{ needs.build.outputs.conflicts }}
+          REASON: ${{ needs.check.outputs.reason || needs.verify.outputs.reason || needs.propose.outputs.reason }}
+          REPORT: ${{ needs.repair.outputs.report }}
         run: |
-          title="Encore update to $NUVIO_TAG failed"
-          issues=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&labels=encore-update&per_page=100" --jq '.[].title')
+          if [[ -n "$NUVIO_TAG" ]]; then
+            title="Encore update to $NUVIO_TAG failed" what="The update to Nuvio $NUVIO_TAG failed."
+          else
+            title="Encore check failed" what="The check for a new Nuvio version failed."
+          fi
+          # A failed check may happen again later, so only an open issue about it counts.
+          issues=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&labels=encore-update&per_page=100" \
+            --jq '.[] | select(.state == "open" or env.NUVIO_TAG != "") | .title')
           if grep -qxF "$title" <<< "$issues"; then
             echo "The issue already exists."
             exit 0
           fi
           failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --jq '
-            .jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out")
-            | "Job " + .name + ", step: "
-              + ([.steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .name][0] // "unknown")')
+            def bad: .conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out";
+            .jobs[] | . + {step: [.steps[]? | select(bad) | .name][0]} | select(bad or .step != null)
+            | "Job " + .name + ", step: " + (.step // "unknown")')
           details=$failed
-          if [[ -n "$CONFLICTS" ]]; then details+=$'\n\nClashing files:\n'$CONFLICTS; fi
+          if [[ -n "$CONFLICTS" ]]; then details+=$'\n\nClashing files:\n'${CONFLICTS:0:5000}; fi
+          if [[ -n "$REASON" ]]; then details+=$'\n\nReason:\n'$REASON; fi
+          if [[ -n "$REPORT" ]]; then details+=$'\n\nReport of the repair agent (not checked):\n'$REPORT; fi
           # Without backticks nothing can leave the code block, and nothing inside it mentions anyone.
           details=${details//\`/\'}
           printf '%s\n' \
-            "@$OWNER The update to Nuvio $NUVIO_TAG failed. Nothing was published; the installed app keeps working." "" \
-            '```' "${details:0:20000}" '```' "" \
+            "@$OWNER $what Nothing was published; the installed app keeps working." "" \
+            '```text' "${details:0:30000}" '```' "" \
             "[The run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)" > body.md
           gh label create encore-update --repo "$GITHUB_REPOSITORY" --description "Encore update problems" --force
           gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label encore-update --body-file body.md
