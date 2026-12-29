@@ -1631,7 +1631,7 @@ private suspend fun HomeViewModel.enrichVisibleContinueWatchingItems(
         .awaitAll()
         .sortedBy { it.first }
         .map { it.second }
-        .let { withMdbListRatings(it) }
+        .let { withMdbListRatings(it.withRatingsFrom(finalItems)) }
 
     // Re-sort if any sortTimestamp changed during enrichment (e.g. release alert
     // detected after TMDB provided a more accurate release date).
@@ -1654,10 +1654,13 @@ private suspend fun HomeViewModel.enrichVisibleContinueWatchingItems(
 
     if (sortedEnrichedItems == finalItems) return@coroutineScope false
 
+    // Encore: only ratings were added. Nuvio saves nothing then, so items without meta are tried again.
+    val onlyRatingsAdded = enrichedItems.equalExceptRatings(finalItems)
+
     // Save enriched next-up info to in-memory overlay so the next CW cycle's
     // cached/partial/normal emissions use enriched data from the start,
     // preventing title/thumbnail flickering between addon and TMDB values.
-    sortedEnrichedItems.forEach { item ->
+    if (!onlyRatingsAdded) sortedEnrichedItems.forEach { item ->
         when (item) {
             is ContinueWatchingItem.NextUp -> {
                 cwEnrichedNextUpOverlay[item.info.contentId] = item.info
@@ -1688,6 +1691,7 @@ private suspend fun HomeViewModel.enrichVisibleContinueWatchingItems(
             state.copy(continueWatchingItems = enrichedMain, upcomingItems = enrichedUpcoming)
         }
     }
+    if (onlyRatingsAdded) return@coroutineScope false
     persistLocalContinueWatchingMetadata(
         originalItems = finalItems,
         enrichedItems = sortedEnrichedItems,
@@ -2752,8 +2756,9 @@ private fun extractImdbIdFromContentId(contentId: String): String? {
 /** Applies enriched overlay from the previous enrichment cycle to avoid
  *  flickering between addon meta and TMDB-enriched values during fresh builds. */
 private suspend fun HomeViewModel.applyContinueWatchingEnrichmentOverlay(
-    items: List<ContinueWatchingItem>
+    freshItems: List<ContinueWatchingItem>
 ): List<ContinueWatchingItem> {
+    val items = freshItems.withRatingsFrom(_uiState.value.run { continueWatchingItems + upcomingItems })
     if (cwEnrichedNextUpOverlay.isEmpty() && cwEnrichedInProgressOverlay.isEmpty()) return items
     return withContext(Dispatchers.Default) {
         var sortChanged = false

@@ -8,11 +8,11 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 
 - **For the user:** focusing a Continue Watching card shows the chosen MDBList ratings at the top of Home, as for other titles. An episode keeps its own IMDb score; the other scores are the show's.
 - **Why:** Nuvio displays `mdbListRatings` for these items but never fetches them.
-- **Files:** `ui/screens/home/ContinueWatchingRatings.kt` and `data/repository/MDBListRatingsForItem.kt` (ours), one line in `HomeViewModelContinueWatching.kt`, two in `ModernHomeModels.kt`.
-- **Must stay true:** nothing is requested when "Use Ratings on Hero" is off; a failed or slow lookup never holds the row back for more than a few seconds or changes it; all lookups start together so the loader batches them.
-- **Tests:** `ModernHomeHeroRatingsTest`, `MDBListRepositoryTest`.
-- **Known limit:** turning the option on, or choosing other providers, reaches Continue Watching at the next progress change or restart.
-- **When porting:** `MDBListRatingsForItem.kt` copies the media type mapping and `ContinueWatchingRatings.kt` the on/off check, so compare them with upstream. In 1.2, check that adding ratings does not mark incomplete next-up items as done (`cwDiskSeededNextUpOverlayIds`).
+- **Files:** `ui/screens/home/ContinueWatchingRatings.kt` and `data/repository/MDBListRatingsForItem.kt` (ours), a few lines in `enrichVisibleContinueWatchingItems` and `applyContinueWatchingEnrichmentOverlay` in `HomeViewModelContinueWatching.kt`, two in `ModernHomeModels.kt`.
+- **Must stay true:** nothing is requested when "Use Ratings on Hero" is off; a failed or slow lookup never holds the row back for more than a few seconds or changes it; all lookups start together so the loader batches them; ratings alone never count as enrichment, so Nuvio saves and retries items exactly as without them, and ratings already on screen stay there while a new cycle runs.
+- **Tests:** `ContinueWatchingRatingsEnrichmentTest`, `ContinueWatchingRatingsTimeoutTest`, `ModernHomeHeroRatingsTest`, `MDBListRepositoryTest`.
+- **Known limit:** turning the option on reaches Continue Watching at the next progress change or restart. Choosing other providers reaches a card that already has ratings at its next episode or a restart.
+- **When porting:** `MDBListRatingsForItem.kt` copies the media type mapping and `ContinueWatchingRatings.kt` the on/off check, so compare them with upstream. In 1.2 the block that saves the overlays also clears `cwDiskSeededNextUpOverlayIds`; all of it must stay behind `onlyRatingsAdded`.
 - **Drop when:** upstream fills `mdbListRatings` for Continue Watching.
 
 ## 2. Trakt sign-in without a client secret, on auth.trakt.tv

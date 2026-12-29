@@ -56,6 +56,27 @@ internal suspend fun <T> enrichWithin(items: List<T>, timeoutMs: Long, fetch: su
     return results
 }
 
+/** Keeps the ratings [known] has for the same card, so they do not disappear while a new cycle looks them up. */
+internal fun List<ContinueWatchingItem>.withRatingsFrom(known: List<ContinueWatchingItem>): List<ContinueWatchingItem> {
+    val ratings = known.associate { it.ratingsKey() to it.ratings() }
+    return map { if (it.ratings() != null) it else it.withRatings(ratings[it.ratingsKey()] ?: return@map it) }
+}
+
+internal fun List<ContinueWatchingItem>.equalExceptRatings(other: List<ContinueWatchingItem>): Boolean =
+    map { it.withRatings(null) } == other.map { it.withRatings(null) }
+
+private fun ContinueWatchingItem.ratingsKey() = Triple(contentId(), season(), episode())
+
+private fun ContinueWatchingItem.ratings(): MDBListRatings? = when (this) {
+    is ContinueWatchingItem.InProgress -> mdbListRatings
+    is ContinueWatchingItem.NextUp -> info.mdbListRatings
+}
+
+private fun ContinueWatchingItem.withRatings(ratings: MDBListRatings?): ContinueWatchingItem = when (this) {
+    is ContinueWatchingItem.InProgress -> copy(mdbListRatings = ratings)
+    is ContinueWatchingItem.NextUp -> copy(info = info.copy(mdbListRatings = ratings))
+}
+
 /** The hero shows a series episode's own IMDb score, not the show's, when one is visible. */
 internal fun heroRatingsForSeries(ratings: MDBListRatings?, episodeImdbRating: Float?): MDBListRatings? {
     if (ratings == null || ratings.isEmpty() || episodeImdbRating == null) return ratings
