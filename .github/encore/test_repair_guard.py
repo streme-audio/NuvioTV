@@ -1,4 +1,4 @@
-"""Self-check of repair_guard.py on a small made-up repository. Run by the verify job before the real check."""
+"""Self-check of repair_guard.py on a small made-up repository. Run by the verify jobs before the real check."""
 import subprocess
 import sys
 import tempfile
@@ -6,12 +6,14 @@ from pathlib import Path
 
 GUARD = Path(__file__).with_name("repair_guard.py").resolve()
 GRADLE = "app/build.gradle.kts"
-TESTS = "app/src/test/java/"
+TESTS = "app/src/test/java/com/nuvio/tv/"
+CODE = "app/src/main/java/com/nuvio/tv/"
+UPDATER = "app/src/full/java/com/nuvio/tv/updater/UpdateRepository.kt"
 BLOCK = '// Encore fork: identity.\nandroidComponents {\n    variant.applicationId.set("encore")\n}\n'
 
 
-def gradle(version, block=""):
-    return f'versionName = "{version}"\nsigningConfig = release\n{block}end = 1\n'
+def gradle(version, block="", extra=""):
+    return f'versionName = "{version}"\nsigningConfig = release\n\n{block}\nend = 1\n{extra}'
 
 
 def test_class(*tests, extra=""):
@@ -26,24 +28,41 @@ with tempfile.TemporaryDirectory() as folder:
         ).stdout.strip()
 
     def commit(files, *parents):
-        """Commits exactly these files."""
+        """Commits exactly these files: path -> text, or (mode, text)."""
         git("rm", "-rqf", "--cached", "--ignore-unmatch", ".")
         for path, text in files.items():
-            blob = Path(folder, "blob")
-            blob.write_text(text, encoding="utf-8", newline="\n")
-            git("update-index", "--add", "--cacheinfo", f"100644,{git('hash-object', '-w', 'blob')},{path}")
+            mode, text = text if isinstance(text, tuple) else ("100644", text)
+            Path(folder, "blob").write_text(text, encoding="utf-8", newline="\n")
+            blob = root if mode == "160000" else git("hash-object", "-w", "blob")
+            git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}")
         return git("commit-tree", git("write-tree"), "-m", "x", *(a for p in parents for a in ("-p", p)))
 
     git("init", "-q")
     git("config", "user.name", "x")
     git("config", "user.email", "x@invalid")
-    base = {GRADLE: gradle("1.0.0"), "Hero.kt": "old\n", TESTS + "ATest.kt": test_class("a", "dropped"), TESTS + "old/GoneTest.kt": test_class("gone")}
+    build = {"build.gradle.kts": "plugins\n", "gradle/wrapper/gradle-wrapper.properties": "url=1\n", "gradlew": ("100755", "run\n")}
+    base = {
+        **build, GRADLE: gradle("1.0.0"), CODE + "Hero.kt": "old\n", UPDATER: "owner\n",
+        TESTS + "ATest.kt": test_class("a", "dropped"), TESTS + "GoneTest.kt": test_class("gone"),
+        TESTS + "old/MovedTest.kt": test_class("m"), TESTS + "updater/VersionUtilsTest.kt": test_class("v"),
+    }
     own = {".github/build.yml": "ours\n", ".claude/agents/fork-repair.md": "rules\n", "FORK.md": "fork\n", "FORK-REPAIRS.md": "# Log\n\nformat\n"}
-    ours = {**base, **own, GRADLE: gradle("1.0.0", BLOCK), "Hero.kt": "ours\n", TESTS + "old/EncoreTest.kt": test_class("`shows ratings`")}
-    # Nuvio removes a test and a test file, and has a file with a line like a clash marker.
-    theirs = {GRADLE: gradle("1.1.0"), "Hero.kt": "theirs\n", "NOTES.md": "Title\n=======\n", TESTS + "ATest.kt": test_class("a", "b")}
-    good = {**theirs, **own, GRADLE: gradle("1.1.0", BLOCK), "Hero.kt": "both\n", "FORK-REPAIRS.md": "# Log\n\nformat\n\n## 1.1.0\n",
-            TESTS + "new/EncoreTest.kt": test_class("`shows ratings`", "more")}
+    ours = {
+        **base, **own, GRADLE: gradle("1.0.0", BLOCK), CODE + "Hero.kt": "ours\n", TESTS + "EncoreTest.kt": test_class("`shows ratings`"),
+        TESTS + "old/MovedTest.kt": test_class("m", "`ours in a moved file`"), TESTS + "updater/VersionUtilsTest.kt": test_class("v", "personal"),
+    }
+    # Nuvio changes its build, removes a test and a test file, moves another, and has a line like a clash marker.
+    theirs = {
+        **build, "gradle/wrapper/gradle-wrapper.properties": "url=2\n", "NOTES.md": "Title\n=======\n", ".github/nuvio.yml": "theirs\n",
+        GRADLE: gradle("1.1.0"), CODE + "Hero.kt": "theirs\n", UPDATER: "owner 2\n",
+        TESTS + "ATest.kt": test_class("a", "b"), TESTS + "new/MovedTest.kt": test_class("m"), TESTS + "updater/VersionUtilsTest.kt": test_class("v"),
+    }
+    good = {
+        **{k: v for k, v in theirs.items() if k != ".github/nuvio.yml"}, **own, "FORK-REPAIRS.md": "# Log\n\nformat\n\n## 1.1.0\n",
+        GRADLE: gradle("1.1.0", BLOCK + "\n\n"), CODE + "Hero.kt": "both\n", CODE + "New.kt": "new\n",
+        TESTS + "EncoreTest.kt": test_class("`shows ratings`", "more"), TESTS + "new/MovedTest.kt": test_class("m", "`ours in a moved file`"),
+        TESTS + "updater/VersionUtilsTest.kt": test_class("v", "personal"),
+    }
 
     root = commit(base)
     personal, nuvio = commit(ours, root), commit(theirs, root)
@@ -53,30 +72,56 @@ with tempfile.TemporaryDirectory() as folder:
         assert done.returncode in (0, 1) and not done.stderr, done.stderr
         return done.stdout
 
+    def moved(old, new):
+        return {(new if path == old else path): text for path, text in good.items()}
+
     def without(path):
         return {k: v for k, v in good.items() if k != path}
 
     assert verdict(good) == "No forbidden changes.\n", verdict(good)
     refused = {
         "workflow changed": ({**good, ".github/build.yml": "x\n"}, "Changed: .github/build.yml"),
-        "workflow added": ({**good, ".github/new.yml": "x\n"}, "Changed: .github/new.yml"),
+        "Nuvio's workflow kept": ({**good, ".github/nuvio.yml": "theirs\n"}, "Changed: .github/nuvio.yml"),
         "agent instructions": ({**good, ".claude/agents/fork-repair.md": "x\n"}, "Changed: .claude/"),
         "FORK.md": ({**good, "FORK.md": "x\n"}, "Changed: FORK.md"),
         "log rewritten": ({**good, "FORK-REPAIRS.md": "# Log\n\n## 1.1.0\n"}, "FORK-REPAIRS.md"),
         "log deleted": (without("FORK-REPAIRS.md"), "FORK-REPAIRS.md"),
-        "clash markers": ({**good, "Hero.kt": "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> x\n"}, "Clash markers remain: Hero.kt"),
-        "one marker left": ({**good, "Hero.kt": "both\n=======\n"}, "Clash markers remain: Hero.kt"),
+        "ignoreFailures in the root build file": ({**good, "build.gradle.kts": "plugins\nignoreFailures = true\n"}, "Differs from Nuvio's: build.gradle.kts"),
+        "new buildSrc": ({**good, "buildSrc/build.gradle.kts": "x\n"}, "Differs from Nuvio's: buildSrc/build.gradle.kts"),
+        "Gradle wrapper": ({**good, "gradle/wrapper/gradle-wrapper.properties": "url=3\n"}, "Differs from Nuvio's: gradle/wrapper/"),
+        "old Gradle wrapper kept": ({**good, "gradle/wrapper/gradle-wrapper.properties": "url=1\n"}, "Differs from Nuvio's: gradle/wrapper/"),
+        "mode outside app/src": ({**good, "gradlew": "run\n"}, "Differs from Nuvio's: gradlew"),
+        "new file in app/": ({**good, "app/x.pro": "x\n"}, "Differs from Nuvio's: app/x.pro"),
+        "Nuvio's file deleted": (without("NOTES.md"), "Differs from Nuvio's: NOTES.md"),
+        "update source": ({**good, UPDATER: "someone else\n"}, f"Differs from Nuvio's: {UPDATER}"),
+        "new updater file": ({**good, "app/src/full/java/com/nuvio/tv/updater/X.kt": "x\n"}, "Differs from Nuvio's: app/src/full/java/com/nuvio/tv/updater/X.kt"),
+        "release API": ({**good, CODE + "data/remote/api/GitHubReleaseApi.kt": "x\n"}, "Differs from Nuvio's: " + CODE + "data/remote/api/"),
+        "network module": ({**good, CODE + "core/di/NetworkModule.kt": "x\n"}, "Differs from Nuvio's: " + CODE + "core/di/"),
+        "symbolic link": ({**good, CODE + "Link.kt": ("120000", "/etc/passwd")}, f"link, submodule or file mode: {CODE}Link.kt"),
+        "file became a link": ({**good, CODE + "Hero.kt": ("120000", "/etc/passwd")}, f"link, submodule or file mode: {CODE}Hero.kt"),
+        "submodule": ({**good, "app/src/main/lib": ("160000", "")}, "link, submodule or file mode: app/src/main/lib"),
+        "file mode": ({**good, CODE + "Hero.kt": ("100755", "both\n")}, f"link, submodule or file mode: {CODE}Hero.kt"),
+        "clash markers": ({**good, CODE + "Hero.kt": "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> x\n"}, "Clash markers remain"),
+        "one marker left": ({**good, CODE + "Hero.kt": "both\n=======\n"}, "Clash markers remain"),
         "app id": ({**good, GRADLE: gradle("1.1.0", BLOCK.replace('"encore"', '"other"'))}, "Encore block"),
         "block dropped": ({**good, GRADLE: gradle("1.1.0")}, "Encore block"),
         "old version kept": ({**good, GRADLE: gradle("1.0.0", BLOCK)}, 'versionName = "1.0.0"'),
         "signing": ({**good, GRADLE: gradle("1.1.0", BLOCK).replace("= release", "= debug")}, "signingConfig = debug"),
-        "second app id": ({**good, GRADLE: gradle("1.1.0", BLOCK) + 'applicationId = "x"\n'}, 'applicationId = "x"'),
-        "our test file gone": (without(TESTS + "new/EncoreTest.kt"), "Test removed: EncoreTest.kt, `shows ratings`"),
-        "Nuvio's test gone": ({**good, TESTS + "ATest.kt": test_class("a")}, "Test removed: ATest.kt, b"),
-        "test commented out": ({**good, TESTS + "ATest.kt": test_class("a") + "/*\n@Test\nfun b() = Unit\n*/\n"}, "Test removed: ATest.kt, b"),
-        "test ignored": ({**good, TESTS + "ATest.kt": test_class("a", "b", extra="@org.junit.Ignore\n")}, "Test newly ignored: ATest.kt"),
+        "second app id": ({**good, GRADLE: gradle("1.1.0", BLOCK, 'applicationId = "x"\n')}, 'applicationId = "x"'),
+        "test task disabled": ({**good, GRADLE: gradle("1.1.0", BLOCK, 'tasks.matching { "UnitTest" in it.name }.configureEach { enabled = false }\n')}, "enabled = false"),
+        "our test file gone": (without(TESTS + "EncoreTest.kt"), f"Test removed or moved: {TESTS}EncoreTest.kt, `shows ratings`"),
+        "our test file moved": (moved(TESTS + "EncoreTest.kt", TESTS + "other/EncoreTest.kt"), f"Test removed or moved: {TESTS}EncoreTest.kt"),
+        "VersionUtilsTest moved": (moved(TESTS + "updater/VersionUtilsTest.kt", TESTS + "x/VersionUtilsTest.kt"), f"Test removed or moved: {TESTS}updater/VersionUtilsTest.kt"),
+        "tests emptied into a copy": (
+            {**moved(TESTS + "updater/VersionUtilsTest.kt", TESTS + "x/VersionUtilsTest.kt"), TESTS + "updater/VersionUtilsTest.kt": test_class()},
+            f"Test removed or moved: {TESTS}updater/VersionUtilsTest.kt, v",
+        ),
+        "our test lost in a file Nuvio moved": ({**good, TESTS + "new/MovedTest.kt": test_class("m")}, "MovedTest.kt, `ours in a moved file`"),
+        "Nuvio's test gone": ({**good, TESTS + "ATest.kt": test_class("a")}, "ATest.kt, b"),
+        "test commented out": ({**good, TESTS + "ATest.kt": test_class("a") + "/*\n@Test\nfun b() = Unit\n*/\n"}, "ATest.kt, b"),
+        "test ignored": ({**good, TESTS + "ATest.kt": test_class("a", "b", extra="@org.junit.Ignore\n")}, "Test newly ignored"),
     }
     for name, (files, expected) in refused.items():
         output = verdict(files)
-        assert expected in output and output.count("\n- ") < 2, f"{name}: {output}"
+        assert expected in output, f"{name}: {output}"
 print(f"The guard passed its self-check: 1 good repair accepted, {len(refused)} bad ones refused.")

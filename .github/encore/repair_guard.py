@@ -8,14 +8,20 @@ import sys
 from collections import Counter
 
 GRADLE = "app/build.gradle.kts"
-# Our only change to that file: everything from this comment up to the end of the androidComponents block.
+LOG = "FORK-REPAIRS.md"
+# These must equal personal's. Everything else outside app/src/ must equal Nuvio's, except GRADLE and LOG.
+OURS = (".github", ".claude", "FORK.md")
+# Our only change to GRADLE: everything from this comment up to the end of the androidComponents block.
 ENCORE_BLOCK = re.compile(r"^// Encore fork:.*?^androidComponents \{$.*?^\}$", re.M | re.S)
-SETTINGS = re.compile(
-    r"signing|key(store|alias|password)|store(file|password)|application_?id|version_?(code|name)"
-    r"|GITHUB_(OWNER|REPO)|IN_APP_UPDATES|encore|onVariants|ignoreFailures|testOptions|<Test>",
-    re.I,
+# They decide where updates come from and what gets installed. Encore changes none of them.
+UPDATES = (
+    "app/src/full/java/com/nuvio/tv/updater",
+    "app/src/main/java/com/nuvio/tv/updater/ReleaseSelector.kt",
+    "app/src/main/java/com/nuvio/tv/core/di/NetworkModule.kt",
+    "app/src/main/java/com/nuvio/tv/data/remote/api/GitHubReleaseApi.kt",
+    "app/src/main/java/com/nuvio/tv/data/remote/dto/GitHubReleaseDto.kt",
 )
-TEST_FILE = re.compile(r"(^|/)src/[^/]*test[^/]*/.*\.(kt|java)$|^scripts/tests/.*\.py$", re.I)
+TEST_FILE = re.compile(r"^app/src/[^/]*test[^/]*/.*\.(kt|java)$", re.I)
 TEST = re.compile(r"@(?:[\w.]+\.)?(?:Test|ParameterizedTest)\b.*?\b(?:fun|void)\s+(`[^`]+`|\w+)", re.S)
 IGNORE = re.compile(r"@(?:[\w.]+\.)?(?:Ignore|Disabled)\b")
 # Strings and names are matched only to skip them, so that a // or /* inside one is not taken for a comment.
@@ -31,69 +37,85 @@ def git(*args, stdin=None, ok=(0,)):
     return done.stdout
 
 
+def files(rev):
+    """Path -> (mode, object) of every file, link and submodule."""
+    entries = (e.split("\t", 1) for e in git("ls-tree", "-r", "-z", rev).decode(errors="replace").split("\0") if e)
+    return {path: (info.split()[0], info.split()[2]) for info, path in entries}
+
+
 def read(rev, path):
-    """The text of a normal file, or None."""
-    entry = git("ls-tree", rev, "--", path)
-    return git("cat-file", "blob", f"{rev}:{path}").decode(errors="replace") if entry.startswith(b"100") else None
+    return git("cat-file", "blob", f"{rev}:{path}").decode(errors="replace") if path in files(rev) else ""
 
 
-def changed(old, new, *paths):
-    return [p.decode(errors="replace") for p in git("diff-tree", "-r", "-z", "--name-only", old, new, "--", *paths).split(b"\0") if p]
+def inside(path, folders):
+    return any(path == f or path.startswith(f + "/") for f in folders)
 
 
-def tests(rev):
-    """Counts of (file name, test name) and of ignore annotations. File names without folders, as Nuvio moves files."""
-    paths = [p for p in git("ls-tree", "-r", "-z", "--name-only", rev).decode(errors="replace").split("\0") if TEST_FILE.search(p)]
+def tests(rev, home=lambda path: path):
+    """Counts of (path, test name) and of ignore annotations per path."""
+    paths = [p for p in files(rev) if TEST_FILE.search(p)]
     out = git("cat-file", "--batch", stdin="".join(f"{rev}:{p}\n" for p in paths).encode())
     found, ignored, at = Counter(), Counter(), 0
     for path in paths:
         end = out.index(b"\n", at)
         size = int(out[at:end].split()[-1])
-        text = out[end + 1 : end + 1 + size].decode(errors="replace")
+        code = COMMENT.sub(lambda m: " " if m[1] else m[0], out[end + 1 : end + 1 + size].decode(errors="replace"))
         at = end + size + 2
-        name = path.rsplit("/", 1)[-1]
-        code = COMMENT.sub(lambda m: " " if m[1] else m[0], text)
-        found[name, "the file"] += 1
-        found.update((name, test) for test in TEST.findall(code))
-        ignored[name] += len(IGNORE.findall(code))
+        found[home(path), "the file"] += 1
+        found.update((home(path), test) for test in TEST.findall(code))
+        ignored[home(path)] += len(IGNORE.findall(code))
     return found, ignored
 
 
-def settings(text):
-    return [line.strip() for line in ENCORE_BLOCK.sub("", text).splitlines() if SETTINGS.search(line)]
-
-
 def check(personal, nuvio, result):
-    refused = [f"Changed: {p}" for p in changed(personal, result, ".github", ".claude", "FORK.md")]
+    refused = []
+    base = git("merge-base", personal, nuvio).decode().strip()
+    ours, theirs, old, new = files(personal), files(nuvio), files(base), files(result)
 
-    log = iter((read(result, "FORK-REPAIRS.md") or "").splitlines())
-    if not all(line in log for line in (read(personal, "FORK-REPAIRS.md") or "").splitlines()):
-        refused.append("FORK-REPAIRS.md lost or changed lines, it may only gain them")
+    for path in sorted(ours.keys() | theirs.keys() | new.keys()):
+        entry, mine, its = new.get(path), ours.get(path), theirs.get(path)
+        if inside(path, OURS):
+            if entry != mine:
+                refused.append(f"Changed: {path}")
+        elif inside(path, UPDATES) or not (path.startswith("app/src/") or path in (GRADLE, LOG)):
+            if entry != its:
+                refused.append(f"Differs from Nuvio's: {path}")
+        elif entry and entry not in (mine, its) and entry[0] not in ({e[0] for e in (mine, its) if e} or {"100644"}) & {"100644", "100755"}:
+            refused.append(f"New or changed link, submodule or file mode: {path}")
+
+    log = iter(read(result, LOG).splitlines())
+    if not all(line in log for line in read(personal, LOG).splitlines()):
+        refused.append(f"{LOG} lost or changed lines, it may only gain them")
 
     # Files that are exactly Nuvio's may hold such lines for their own reasons.
-    from_encore = set(changed(nuvio, result))
     marked = git("grep", "-zlIE", r"^(<{7}|={7}|>{7}|\|{7})([[:space:]]|$)", result, ok=(0, 1)).decode(errors="replace")
     for name in filter(None, marked.split("\0")):
         path = name.split(":", 1)[1]
-        if path in from_encore:
+        if new[path] != theirs.get(path):
             refused.append(f"Clash markers remain: {path}")
 
-    ours, theirs, new = (read(rev, GRADLE) or "" for rev in (personal, nuvio, result))
-    block = ENCORE_BLOCK.findall(ours)
-    if len(block) != 1 or ENCORE_BLOCK.findall(new) != block:
+    gradle = read(result, GRADLE)
+    block = ENCORE_BLOCK.findall(read(personal, GRADLE))
+    if len(block) != 1 or ENCORE_BLOCK.findall(gradle) != block:
         refused.append(f"The Encore block in {GRADLE} (app id, version, update source) is not exactly the one on personal")
-    # The version itself has to change with every update, so outside our block Nuvio's lines are the right ones.
-    if settings(new) != settings(theirs):
-        different = sorted((Counter(settings(new)) - Counter(settings(theirs))) + (Counter(settings(theirs)) - Counter(settings(new))))
-        refused.append(f"Signing, app id, version, update or test settings in {GRADLE} differ from Nuvio's: {'; '.join(different) or 'other order'}")
+    # The version changes with every update, so outside our block Nuvio's lines are the right ones.
+    rest, wanted = ([line for line in text.splitlines() if line.strip()] for text in (ENCORE_BLOCK.sub("", gradle), read(nuvio, GRADLE)))
+    if rest != wanted:
+        lines = [line.strip() for line in ((Counter(rest) - Counter(wanted)) + (Counter(wanted) - Counter(rest)))]
+        refused.append(f"{GRADLE} differs from Nuvio's outside the Encore block: {'; '.join(lines[:10]) or 'other order'}")
 
-    base = git("merge-base", personal, nuvio).decode().strip()
-    (p, p_off), (n, n_off), (b, _), (r, r_off) = (tests(rev) for rev in (personal, nuvio, base, result))
+    # Tests stay in their file, or go with it when Nuvio moved it.
+    moved = {p.rsplit("/", 1)[-1]: p for p in theirs if p not in old}
+
+    def home(path):
+        return path if path in theirs or path not in old else moved.get(path.rsplit("/", 1)[-1], path)
+
+    (p, p_off), (b, _), (n, n_off), (r, r_off) = tests(personal, home), tests(base, home), tests(nuvio), tests(result)
     for key in sorted(p.keys() | n.keys()):
         # As in a merge: a test that one side removed may go, any other test of either side must be there.
         if r[key] < min(max(p[key], n[key]), p[key] + n[key] - b[key]):
-            refused.append(f"Test removed: {key[0]}, {key[1]}")
-    refused += [f"Test newly ignored: {name}" for name in sorted(r_off) if r_off[name] > max(p_off[name], n_off[name])]
+            refused.append(f"Test removed or moved: {key[0]}, {key[1]}")
+    refused += [f"Test newly ignored: {path}" for path in sorted(r_off) if r_off[path] > max(p_off[path], n_off[path])]
     return refused
 
 
