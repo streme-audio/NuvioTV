@@ -744,7 +744,7 @@ jobs:
             block "$REPORT" 20000
             printf '%s\n' "### Checked in a separate job" "" \
               "- Outside app/src/, only our own files differ from Nuvio's, and app/build.gradle.kts only by the Encore block (app id, version, update source)." \
-              "- The updater is Nuvio's. No test was removed, moved or ignored, and there are no new links or submodules." \
+              "- Updater files that Encore does not patch, including where updates come from, are Nuvio's. Look at any updater file listed above under 'Files Claude changed' before merging. No test was removed, moved or ignored, and there are no new links or submodules." \
               "- The unit tests and the release build passed: [the run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)." "" \
               "After updating, check on the TV: ratings when a Continue Watching card has focus, the Trakt connection, playback of one title, and the version shown in the app."
           } > ../body.md

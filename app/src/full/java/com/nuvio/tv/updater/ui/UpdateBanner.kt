@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +36,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -46,26 +48,38 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.tv.material3.Border
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.Icon
 import androidx.tv.material3.IconButton
 import androidx.tv.material3.IconButtonDefaults
+import androidx.tv.material3.LocalContentColor
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.theme.ThemeColors
 import com.nuvio.tv.ui.theme.accentBrush
+import com.nuvio.tv.updater.UpdateInstallProgress
 import com.nuvio.tv.updater.UpdateUiState
 import com.nuvio.tv.updater.model.AppUpdate
+import kotlinx.coroutines.delay
 
 private const val AUTO_DISMISS_MS = 20_000
+// Pressing Home on Android's confirmation sends no result, so the button must free itself.
+private const val INSTALL_STUCK_TIMEOUT_MS = 30_000L
 
 @Composable
 internal fun UpdateBanner(
@@ -94,8 +108,26 @@ internal fun UpdateBanner(
     val progressAlpha = if (lightAccent) 0.18f else 1f
     val dividerColor = NuvioTheme.colors.Border
     var bannerHasFocus by remember { mutableStateOf(false) }
+    val installInProgress by UpdateInstallProgress.installing.collectAsStateWithLifecycle()
+    val installing = installInProgress && !isInstalledUpdate
+    val installingText = stringResource(R.string.addon_installing)
+    val installingAlpha by animateFloatAsState(
+        targetValue = if (installing) 1f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "updateBannerInstalling"
+    )
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(installing) {
+        if (installing) {
+            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                delay(INSTALL_STUCK_TIMEOUT_MS)
+                UpdateInstallProgress.finish()
+            }
+        }
+    }
     val subtitle = when {
         isInstalledUpdate -> stringResource(R.string.update_installed_automatically)
+        installing -> installingText
         state.errorMessage != null -> state.errorMessage
         state.isDownloading && state.downloadProgress != null -> stringResource(
             R.string.update_downloading_progress,
@@ -180,7 +212,7 @@ internal fun UpdateBanner(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = when {
-                        state.errorMessage != null -> NuvioTheme.colors.Error
+                        state.errorMessage != null && !installing -> NuvioTheme.colors.Error
                         state.isDownloading && lightAccent -> NuvioTheme.colors.TextPrimary
                         state.isDownloading -> NuvioTheme.colors.OnSecondary
                         else -> NuvioTheme.colors.TextSecondary
@@ -202,6 +234,7 @@ internal fun UpdateBanner(
                 Button(
                     onClick = {
                         when {
+                            installing -> Unit
                             state.isDownloading -> Unit
                             state.downloadedApkPath != null -> onInstall()
                             else -> onDownload()
@@ -210,6 +243,7 @@ internal fun UpdateBanner(
                     enabled = state.isDownloading ||
                         state.downloadedApkPath != null ||
                         state.isUpdateAvailable,
+                    modifier = Modifier.semantics { if (installing) stateDescription = installingText },
                     colors = ButtonDefaults.colors(
                         containerColor = NuvioTheme.colors.Secondary,
                         focusedContainerColor = NuvioTheme.colors.SecondaryVariant,
@@ -219,15 +253,27 @@ internal fun UpdateBanner(
                     shape = ButtonDefaults.shape(RoundedCornerShape(50)),
                     contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
                 ) {
-                    Text(
-                        text = when {
-                            state.isDownloading -> stringResource(R.string.update_downloading_ellipsis)
-                            state.downloadedApkPath != null -> stringResource(R.string.update_install)
-                            state.errorMessage != null -> stringResource(R.string.action_retry)
-                            else -> stringResource(R.string.update_download)
-                        },
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = when {
+                                state.isDownloading -> stringResource(R.string.update_downloading_ellipsis)
+                                state.downloadedApkPath != null -> stringResource(R.string.update_install)
+                                state.errorMessage != null -> stringResource(R.string.action_retry)
+                                else -> stringResource(R.string.update_download)
+                            },
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.alpha(1f - installingAlpha)
+                        )
+                        // Laid over the label so the button keeps its size; not composed when idle, as it never stops.
+                        if (installingAlpha > 0f) {
+                            Box(Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+                                LoadingIndicator(
+                                    modifier = Modifier.requiredSize(28.dp).alpha(installingAlpha),
+                                    color = LocalContentColor.current
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

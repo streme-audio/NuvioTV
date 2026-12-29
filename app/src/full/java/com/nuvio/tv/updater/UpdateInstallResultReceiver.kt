@@ -26,6 +26,11 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
         val apkFile = intent.getStringExtra(EXTRA_APK_PATH)?.let(::File)
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
         Log.i(TAG, "Session $sessionId status=$status background=$background dm=$withDexMetadata message=$message")
+        // The user declined, or the session was abandoned on purpose: asking again would also drop the dex metadata.
+        if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+            if (!background) UpdateInstallProgress.finish()
+            return
+        }
 
         when (status) {
             PackageInstaller.STATUS_SUCCESS -> Unit

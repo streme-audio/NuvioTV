@@ -44,6 +44,7 @@ object ApkInstaller {
         background: Boolean,
         withDexMetadata: Boolean = true
     ) {
+        if (!background) UpdateInstallProgress.start()
         val packageInstaller = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(context.packageName)
@@ -93,6 +94,7 @@ object ApkInstaller {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
         context.startActivity(intent)
+        UpdateInstallProgress.finish()
     }
 
     private fun PackageInstaller.Session.writeFile(name: String, file: File) {

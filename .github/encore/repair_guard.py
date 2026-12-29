@@ -13,7 +13,8 @@ LOG = "FORK-REPAIRS.md"
 OURS = (".github", ".claude", "FORK.md")
 # Our only change to GRADLE: everything from this comment up to the end of the androidComponents block.
 ENCORE_BLOCK = re.compile(r"^// Encore fork:.*?^androidComponents \{$.*?^\}$", re.M | re.S)
-# They decide where updates come from and what gets installed. Encore changes none of them.
+# They decide where updates come from and what gets installed. Those Encore does not patch (personal's equals the merge
+# base's) must be Nuvio's; the ones it patches may be repaired like other source files.
 UPDATES = (
     "app/src/full/java/com/nuvio/tv/updater",
     "app/src/main/java/com/nuvio/tv/updater/ReleaseSelector.kt",
@@ -81,11 +82,15 @@ def check(personal, nuvio, result):
         if inside(path, OURS):
             if entry != mine:
                 refused.append(f"Changed: {path}")
-        elif inside(path, UPDATES) or not (path.startswith("app/src/") or path in (GRADLE, LOG)):
+        elif inside(path, UPDATES) and mine == old.get(path) or not (path.startswith("app/src/") or path in (GRADLE, LOG)):
             if entry != its:
                 refused.append(f"Differs from Nuvio's: {path}")
         elif entry and entry not in (mine, its) and entry[0] not in ({e[0] for e in (mine, its) if e} or {"100644"}) & {"100644", "100755"}:
             refused.append(f"New or changed link, submodule or file mode: {path}")
+
+        # A patched updater file may only disappear along with Nuvio's.
+        if inside(path, UPDATES) and mine and mine != old.get(path) and not entry and not (path in old and not its):
+            refused.append(f"Encore's updater file is gone: {path}")
 
         # The verify job picks tests by package, and a new class or setting can replace the test library.
         if not entry or entry in (mine, its) or not path.startswith("app/src/"):

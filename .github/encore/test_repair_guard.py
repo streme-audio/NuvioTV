@@ -9,6 +9,9 @@ GRADLE = "app/build.gradle.kts"
 TESTS = "app/src/test/java/com/nuvio/tv/"
 CODE = "app/src/main/java/com/nuvio/tv/"
 UPDATER = "app/src/full/java/com/nuvio/tv/updater/UpdateRepository.kt"
+PATCHED = "app/src/full/java/com/nuvio/tv/updater/ApkInstaller.kt"
+OWN = "app/src/full/java/com/nuvio/tv/updater/Progress.kt"
+DROPPED = "app/src/full/java/com/nuvio/tv/updater/Dropped.kt"
 BLOCK = '// Encore fork: identity.\nandroidComponents {\n    variant.applicationId.set("encore")\n}\n'
 
 
@@ -44,24 +47,24 @@ with tempfile.TemporaryDirectory() as folder:
     git("config", "user.email", "x@invalid")
     build = {"build.gradle.kts": "plugins\n", "gradle/wrapper/gradle-wrapper.properties": "url=1\n", "gradlew": ("100755", "run\n")}
     base = {
-        **build, GRADLE: gradle("1.0.0"), CODE + "Hero.kt": "old\n", UPDATER: "owner\n",
+        **build, GRADLE: gradle("1.0.0"), CODE + "Hero.kt": "old\n", UPDATER: "owner\n", PATCHED: "old\n", DROPPED: "old\n",
         TESTS + "ATest.kt": test_class("a", "dropped"), TESTS + "GoneTest.kt": test_class("gone"),
         TESTS + "old/MovedTest.kt": test_class("m"), TESTS + "updater/VersionUtilsTest.kt": test_class("v"),
     }
     own = {".github/build.yml": "ours\n", ".claude/agents/fork-repair.md": "rules\n", "FORK.md": "fork\n", "FORK-REPAIRS.md": "# Log\n\nformat\n"}
     ours = {
-        **base, **own, GRADLE: gradle("1.0.0", BLOCK), CODE + "Hero.kt": "ours\n", TESTS + "EncoreTest.kt": test_class("`shows ratings`"),
+        **base, **own, GRADLE: gradle("1.0.0", BLOCK), CODE + "Hero.kt": "ours\n", PATCHED: "ours\n", DROPPED: "ours\n", OWN: "own\n", TESTS + "EncoreTest.kt": test_class("`shows ratings`"),
         TESTS + "old/MovedTest.kt": test_class("m", "`ours in a moved file`"), TESTS + "updater/VersionUtilsTest.kt": test_class("v", "personal"),
     }
     # Nuvio changes its build, removes a test and a test file, moves another, and has a line like a clash marker.
     theirs = {
         **build, "gradle/wrapper/gradle-wrapper.properties": "url=2\n", "NOTES.md": "Title\n=======\n", ".github/nuvio.yml": "theirs\n",
-        GRADLE: gradle("1.1.0"), CODE + "Hero.kt": "theirs\n", UPDATER: "owner 2\n",
+        GRADLE: gradle("1.1.0"), CODE + "Hero.kt": "theirs\n", UPDATER: "owner 2\n", PATCHED: "theirs\n",
         TESTS + "ATest.kt": test_class("a", "b"), TESTS + "new/MovedTest.kt": test_class("m"), TESTS + "updater/VersionUtilsTest.kt": test_class("v"),
     }
     good = {
         **{k: v for k, v in theirs.items() if k != ".github/nuvio.yml"}, **own, "FORK-REPAIRS.md": "# Log\n\nformat\n\n## 1.1.0\n",
-        GRADLE: gradle("1.1.0", BLOCK + "\n\n"), CODE + "Hero.kt": "both\n", CODE + "New.kt": "new\n", TESTS + "NewTest.kt": test_class("n"),
+        GRADLE: gradle("1.1.0", BLOCK + "\n\n"), CODE + "Hero.kt": "both\n", PATCHED: "both\n", OWN: "own\n", CODE + "New.kt": "new\n", TESTS + "NewTest.kt": test_class("n"),
         TESTS + "EncoreTest.kt": test_class("`shows ratings`", "more"), TESTS + "new/MovedTest.kt": test_class("m", "`ours in a moved file`"),
         TESTS + "updater/VersionUtilsTest.kt": test_class("v", "personal"),
     }
@@ -80,7 +83,8 @@ with tempfile.TemporaryDirectory() as folder:
     def without(path):
         return {k: v for k, v in good.items() if k != path}
 
-    assert verdict(good) == "No forbidden changes.\n", verdict(good)
+    for files in (good, {**good, OWN: "adapted\n"}):
+        assert verdict(files) == "No forbidden changes.\n", verdict(files)
     refused = {
         "workflow changed": ({**good, ".github/build.yml": "x\n"}, "Changed: .github/build.yml"),
         "Nuvio's workflow kept": ({**good, ".github/nuvio.yml": "theirs\n"}, "Changed: .github/nuvio.yml"),
@@ -99,6 +103,9 @@ with tempfile.TemporaryDirectory() as folder:
         "new updater file": ({**good, "app/src/full/java/com/nuvio/tv/updater/X.kt": "x\n"}, "Differs from Nuvio's: app/src/full/java/com/nuvio/tv/updater/X.kt"),
         "release API": ({**good, CODE + "data/remote/api/GitHubReleaseApi.kt": "x\n"}, "Differs from Nuvio's: " + CODE + "data/remote/api/"),
         "network module": ({**good, CODE + "core/di/NetworkModule.kt": "x\n"}, "Differs from Nuvio's: " + CODE + "core/di/"),
+        "clash markers in a patched updater file": ({**good, PATCHED: "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> x\n"}, f"Clash markers remain: {PATCHED}"),
+        "patched updater file gone": (without(PATCHED), f"Encore's updater file is gone: {PATCHED}"),
+        "our updater file gone": (without(OWN), f"Encore's updater file is gone: {OWN}"),
         "symbolic link": ({**good, CODE + "Link.kt": ("120000", "/etc/passwd")}, f"link, submodule or file mode: {CODE}Link.kt"),
         "file became a link": ({**good, CODE + "Hero.kt": ("120000", "/etc/passwd")}, f"link, submodule or file mode: {CODE}Hero.kt"),
         "submodule": ({**good, "app/src/main/lib": ("160000", "")}, "link, submodule or file mode: app/src/main/lib"),
@@ -141,4 +148,4 @@ with tempfile.TemporaryDirectory() as folder:
     for name, (files, expected) in refused.items():
         output = verdict(files)
         assert expected in output, f"{name}: {output}"
-print(f"The guard passed its self-check: 1 good repair accepted, {len(refused)} bad ones refused.")
+print(f"The guard passed its self-check: 2 good repairs accepted, {len(refused)} bad ones refused.")
