@@ -730,7 +730,7 @@ jobs:
           fi
           # Without backticks nothing can leave a code block, and nothing inside one mentions anyone.
           # Phones cut off long lines in it, so fmt breaks them at spaces.
-          block() { local text=${1//\`/\'}; printf '%s\n' '```text' "$(fmt -s -w 36 <<< "${text:0:$2}")" '```' ""; }
+          block() { local text=${1//\`/\'}; text=$(fmt -s -w 36 <<< "$text"); printf '%s\n' '```text' "${text:0:$2}" '```' ""; }
           {
             printf '%s\n' "@$OWNER The update to Nuvio $NUVIO_TAG did not work by itself. Claude repaired it, and the repair passed." "" "$after" "" "### What went wrong" ""
             block "$what" 5000
@@ -813,9 +813,10 @@ jobs:
           # Without backticks nothing can leave the code block, and nothing inside it mentions anyone.
           # Phones cut off long lines in it, so fmt breaks them at spaces.
           details=${details//\`/\'}
+          details=$(fmt -s -w 36 <<< "$details")
           printf '%s\n' \
             "@$OWNER $what Nothing was published; the installed app keeps working." "" \
-            '```text' "$(fmt -s -w 36 <<< "${details:0:30000}")" '```' "" \
+            '```text' "${details:0:30000}" '```' "" \
             "[The run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)" > body.md
           if [[ -n "$number" ]]; then
             gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body-file body.md
