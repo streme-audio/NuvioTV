@@ -43,13 +43,16 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 
 ## 5. Automatic builds
 
-- **For the user:** a new Encore version is built, signed and published on GitHub without the PC. Both workflows are started by hand.
-- **What they do:** "Build Encore" (`encore-build.yml`) runs the unit tests, builds the arm64 release APK, signs it, checks certificate, app id and version, and, only if `publish` is ticked, makes it the latest release. "Encore message test" (`encore-message-test.yml`) has the GitHub Actions bot open an issue that mentions the owner.
+- **For the user:** a new stable Nuvio release becomes an Encore update on GitHub without the PC. If that fails, one message arrives and the installed app keeps working.
+- **Daily check** (`encore-build.yml`, also started by hand): takes Nuvio's latest release and stops if Encore has released it or has an `encore-update` issue for it. Otherwise it merges the tag into `personal` without pushing, keeping our `.github/` (any other clash stops it), tests, builds, signs, checks certificate, app id and version, and publishes `<nuvio>+personal.1`. A failure opens the issue that mentions the owner. To try again, delete the issue or remove its label, or start it by hand with the Nuvio tag (closing the issue is not enough).
+- **By hand:** with no Nuvio tag it builds `personal` as it is, and needs a build number; with a tag it merges first (a beta is never published).
+- "Encore message test" (`encore-message-test.yml`) has the GitHub Actions bot open an issue that mentions the owner.
+- **Known limit:** GitHub switches off schedules in a public repository after 60 days without activity; it sends an email.
 - **Repository variables** (public values): `NUVIO_SUPABASE_URL`, `NUVIO_SUPABASE_ANON_KEY`, `AVATAR_PUBLIC_BASE_URL`, `INTRODB_API_URL`, `TRAKT_CLIENT_ID`.
 - **Secrets of the `signing` environment**, not of the repository: `ENCORE_KEYSTORE_BASE64`, `ENCORE_KEYSTORE_PASSWORD`.
 - **Must stay true:** the `signing` environment allows only the `personal` branch, otherwise a workflow on another branch could read the key. Set that up before adding the secrets or running a build (GitHub creates a missing environment without any limit). The build job never sees secrets; the signing job runs no repository code. A ruleset on `personal` blocks changes, force pushes and deletion by everyone except the repository admin (so by GitHub Actions too), because whoever can change `personal` can get code signed.
-- **Also needed:** `personal` as the default branch, Actions on, and Issues on for the message test.
-- **When porting:** delete whatever workflows Nuvio brings along, and compare the NDK and CMake versions, `DOVI_*` flags and test list with `encore-build.yml`.
+- **Also needed:** `personal` as the default branch, Actions on, and Issues on (the messages are issues).
+- **When porting:** delete whatever workflows Nuvio brings along (a build ignores them), and compare the NDK and CMake versions, `DOVI_*` flags and test list with `encore-build.yml`.
 
 ## Build settings
 
