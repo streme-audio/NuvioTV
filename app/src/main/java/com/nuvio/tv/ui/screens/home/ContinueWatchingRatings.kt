@@ -56,6 +56,20 @@ internal suspend fun <T> enrichWithin(items: List<T>, timeoutMs: Long, fetch: su
     return results
 }
 
+/**
+ * Items that must not be saved as enriched because they only gained ratings. When enrichment changed nothing, Nuvio
+ * saves nothing, and an item whose meta was missing (it comes back as the same instance) is tried again next cycle.
+ */
+internal fun idsStillToEnrich(
+    original: List<ContinueWatchingItem>,
+    enrichedWithoutRatings: List<ContinueWatchingItem>
+): Set<String> {
+    if (enrichedWithoutRatings != original) return emptySet()
+    return original.zip(enrichedWithoutRatings)
+        .filter { (before, after) -> before === after }
+        .mapTo(mutableSetOf()) { (before, _) -> before.contentId() }
+}
+
 /** The hero shows a series episode's own IMDb score, not the show's, when one is visible. */
 internal fun heroRatingsForSeries(ratings: MDBListRatings?, episodeImdbRating: Float?): MDBListRatings? {
     if (ratings == null || ratings.isEmpty() || episodeImdbRating == null) return ratings
