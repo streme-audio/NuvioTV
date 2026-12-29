@@ -23,6 +23,10 @@ UPDATES = (
 )
 TEST_FILE = re.compile(r"^app/src/[^/]*test[^/]*/.*\.(kt|java)$", re.I)
 TEST = re.compile(r"@(?:[\w.]+\.)?(?:Test|ParameterizedTest)\b.*?\b(?:fun|void)\s+(`[^`]+`|\w+)", re.S)
+TEST_RESOURCE = re.compile(r"^app/src/[^/]*test[^/]*/resources/", re.I)
+SOURCE_FOLDER = re.compile(r"^app/src/[^/]+/(?:java|kotlin)/(.+)/")
+# Kotlin allows a line break before a dot, so a name that goes on after one does not count.
+PACKAGE = re.compile(r"^\s*package\s+([\w.]+)(?!\s*\.)", re.M)
 IGNORE = re.compile(r"@(?:[\w.]+\.)?(?:Ignore|Disabled)\b")
 # Strings and names are matched only to skip them, so that a // or /* inside one is not taken for a comment.
 COMMENT = re.compile(
@@ -82,6 +86,20 @@ def check(personal, nuvio, result):
                 refused.append(f"Differs from Nuvio's: {path}")
         elif entry and entry not in (mine, its) and entry[0] not in ({e[0] for e in (mine, its) if e} or {"100644"}) & {"100644", "100755"}:
             refused.append(f"New or changed link, submodule or file mode: {path}")
+
+        # The verify job picks tests by package, and a new class or setting can replace the test library.
+        if not entry or entry in (mine, its) or not path.startswith("app/src/"):
+            continue
+        added = not (mine or its)
+        if added and TEST_RESOURCE.search(path):
+            refused.append(f"New test resource: {path}")
+        if path.endswith((".kt", ".java")) and (added or TEST_FILE.search(path)):
+            folder = SOURCE_FOLDER.search(path)
+            package = PACKAGE.search(COMMENT.sub(" ", read(result, path)))
+            if not (folder and package and package[1] == folder[1].replace("/", ".")):
+                refused.append(f"The package line does not match the folder: {path}")
+            if added and not (folder and f"{folder[1]}/".startswith("com/nuvio/tv/")):
+                refused.append(f"New source file outside com/nuvio/tv/: {path}")
 
     log = iter(read(result, LOG).splitlines())
     if not all(line in log for line in read(personal, LOG).splitlines()):

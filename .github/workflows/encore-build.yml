@@ -647,6 +647,14 @@ jobs:
           REPORT: ${{ needs.repair.outputs.report }}
         run: |
           git checkout -q --detach refs/heads/repair
+          # Claude cannot delete files, so new ones that the refusal names go here. Every refusal ends with ": <path>".
+          added() { git -c core.quotePath=false diff --name-only --no-renames --diff-filter=A "$1" refs/heads/repair | LC_ALL=C sort; }
+          if [[ -n "$REASON" ]]; then
+            LC_ALL=C comm -12 <(added "$GITHUB_SHA") <(added "$NUVIO_SHA") > "$RUNNER_TEMP/added.txt"
+            while IFS= read -r file; do
+              if [[ $'\n'$REASON$'\n' == *": $file"$'\n'* ]]; then git rm -qf -- "$file"; echo "Removed $file"; fi
+            done < "$RUNNER_TEMP/added.txt"
+          fi
           mkdir -p "$RUNNER_TEMP/repair"
           cd "$RUNNER_TEMP/repair"
           if [[ -n "$CONFLICTS" ]]; then printf '%s\n' "$CONFLICTS" > clashes.txt; fi
@@ -713,7 +721,9 @@ jobs:
           commit=$(git commit-tree "$TREE" -p "$GITHUB_SHA" -p "$NUVIO_SHA" -m "Merge Nuvio $NUVIO_TAG, repaired")
           # What Claude changed, from Git and not from its report. Git's own merge exits with 1 when files clash.
           merged=$(git merge-tree --write-tree --no-messages "$GITHUB_SHA" "$NUVIO_SHA" || true)
-          changed=$(git diff --name-only "${merged%%$'\n'*}" "$TREE" -- . ':!.github' ':!.claude')
+          changed=$(git -c core.quotePath=false diff --name-only "${merged%%$'\n'*}" "$TREE" -- . ':!.github' ':!.claude')
+          tests=$(grep -iE '^"?app/src/[^/]*test[^/]*/' <<< "$changed" || true)
+          others=$(grep -ivE '^"?app/src/[^/]*test[^/]*/' <<< "$changed" || true)
 
           title="Encore with Nuvio $NUVIO_TAG (repaired)" draft=false
           after="**Merging this publishes $NUVIO_TAG+personal.1.** If you do not want it, close this and leave the branch; deleting the branch allows a new attempt."
@@ -732,7 +742,11 @@ jobs:
             printf '%s\n' "@$OWNER The update to Nuvio $NUVIO_TAG did not work by itself. Claude repaired it, and the repair passed." "" "$after" "" "### What went wrong" ""
             block "$what" 5000
             printf '%s\n' "### Files Claude changed" ""
-            block "$changed" 5000
+            block "$others" 5000
+            if [[ -n "$tests" ]]; then
+              printf '%s\n' "### Tests Claude changed: look at these" ""
+              block "$tests" 5000
+            fi
             printf '%s\n' "### Claude's report" "" "Written by the repair agent, which cannot run code; not checked. It says what to look at on the TV." ""
             block "$REPORT" 20000
             printf '%s\n' "### Checked in a separate job" "" \

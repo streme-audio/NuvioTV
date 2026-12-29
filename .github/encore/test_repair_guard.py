@@ -28,10 +28,12 @@ with tempfile.TemporaryDirectory() as folder:
         ).stdout.strip()
 
     def commit(files, *parents):
-        """Commits exactly these files: path -> text, or (mode, text)."""
+        """Commits exactly these files: path -> text, or (mode, text). Source files without a package line get the right one."""
         git("rm", "-rqf", "--cached", "--ignore-unmatch", ".")
         for path, text in files.items():
             mode, text = text if isinstance(text, tuple) else ("100644", text)
+            if path.endswith((".kt", ".java")) and mode.startswith("100") and "package " not in text:
+                text = f"package {path.split('/java/')[1].rsplit('/', 1)[0].replace('/', '.')}\n{text}"
             Path(folder, "blob").write_text(text, encoding="utf-8", newline="\n")
             blob = root if mode == "160000" else git("hash-object", "-w", "blob")
             git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}")
@@ -59,7 +61,7 @@ with tempfile.TemporaryDirectory() as folder:
     }
     good = {
         **{k: v for k, v in theirs.items() if k != ".github/nuvio.yml"}, **own, "FORK-REPAIRS.md": "# Log\n\nformat\n\n## 1.1.0\n",
-        GRADLE: gradle("1.1.0", BLOCK + "\n\n"), CODE + "Hero.kt": "both\n", CODE + "New.kt": "new\n",
+        GRADLE: gradle("1.1.0", BLOCK + "\n\n"), CODE + "Hero.kt": "both\n", CODE + "New.kt": "new\n", TESTS + "NewTest.kt": test_class("n"),
         TESTS + "EncoreTest.kt": test_class("`shows ratings`", "more"), TESTS + "new/MovedTest.kt": test_class("m", "`ours in a moved file`"),
         TESTS + "updater/VersionUtilsTest.kt": test_class("v", "personal"),
     }
@@ -116,6 +118,21 @@ with tempfile.TemporaryDirectory() as folder:
             {**moved(TESTS + "updater/VersionUtilsTest.kt", TESTS + "x/VersionUtilsTest.kt"), TESTS + "updater/VersionUtilsTest.kt": test_class()},
             f"Test removed or moved: {TESTS}updater/VersionUtilsTest.kt, v",
         ),
+        "tests in another package": (
+            {**good, TESTS + "updater/VersionUtilsTest.kt": "package com.nuvio.tv.other\n" + test_class("v", "personal")},
+            f"package line does not match the folder: {TESTS}updater/VersionUtilsTest.kt",
+        ),
+        "right package only in a string": (
+            {**good, TESTS + "ATest.kt": '@file:Suppress("""\npackage com.nuvio.tv\n""")\npackage other\n' + test_class("a", "b")},
+            f"package line does not match the folder: {TESTS}ATest.kt",
+        ),
+        "package name goes on after a line break": (
+            {**good, TESTS + "ATest.kt": "package com.nuvio.tv\n.other\n" + test_class("a", "b")},
+            f"package line does not match the folder: {TESTS}ATest.kt",
+        ),
+        "replaced test library": ({**good, "app/src/test/java/org/junit/Assert.java": "x\n"}, "outside com/nuvio/tv/: app/src/test/java/org/junit/Assert.java"),
+        "replaced test library in main": ({**good, CODE + "Assert.kt": "package org.junit\n"}, f"package line does not match the folder: {CODE}Assert.kt"),
+        "test settings": ({**good, "app/src/test/resources/robolectric.properties": "x\n"}, "New test resource: app/src/test/resources/robolectric.properties"),
         "our test lost in a file Nuvio moved": ({**good, TESTS + "new/MovedTest.kt": test_class("m")}, "MovedTest.kt, `ours in a moved file`"),
         "Nuvio's test gone": ({**good, TESTS + "ATest.kt": test_class("a")}, "ATest.kt, b"),
         "test commented out": ({**good, TESTS + "ATest.kt": test_class("a") + "/*\n@Test\nfun b() = Unit\n*/\n"}, "ATest.kt, b"),
