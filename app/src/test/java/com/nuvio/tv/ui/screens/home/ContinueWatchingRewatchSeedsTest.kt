@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.screens.home
 import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.testWatchProgress
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -13,7 +14,7 @@ class ContinueWatchingRewatchSeedsTest {
     private val rewatched = episode(season = 1, episode = 5, lastWatched = 2_000L)
 
     @Test
-    fun `a rewatched episode of a fully watched show becomes the seed, with its own video id`() {
+    fun `a rewatched episode becomes the seed, with its own video id`() {
         val seed = finale.copy(name = "Seed name")
 
         val moved = rewatchSeeds(seeds = listOf(seed)).getValue(SHOW)
@@ -27,13 +28,26 @@ class ContinueWatchingRewatchSeedsTest {
     }
 
     @Test
-    fun `a show with unwatched episodes keeps its furthest episode`() {
-        assertTrue(rewatchSeeds(fullyWatchedIds = setOf("tt_other")).isEmpty())
+    fun `an aired episode after the furthest one wins over the rewatch`() {
+        assertTrue(rewatchSeeds(hasAiredNext = { it == finale }).isEmpty())
     }
 
     @Test
-    fun `an aired episode after the finale wins over the rewatch`() {
-        assertTrue(rewatchSeeds(hasAiredNext = { it == finale }).isEmpty())
+    fun `a rewatch counts within the day limit, and always without one`() {
+        val limitMs = 60L * 24 * 60 * 60 * 1000
+
+        assertEquals(setOf(SHOW), rewatchSeeds(daysCap = 60, nowMs = rewatched.lastWatched + limitMs).keys)
+        assertTrue(rewatchSeeds(daysCap = 60, nowMs = rewatched.lastWatched + limitMs + 1).isEmpty())
+        assertEquals(setOf(SHOW), rewatchSeeds(daysCap = 0, nowMs = Long.MAX_VALUE).keys)
+    }
+
+    @Test
+    fun `only a candidate that kept its rewatched episode is a rewatch`() {
+        val furthestSeeds = mapOf(SHOW to finale)
+
+        assertTrue(isRewatchSeed(rewatched, furthestSeeds))
+        assertFalse(isRewatchSeed(finale, furthestSeeds))
+        assertFalse(isRewatchSeed(rewatched, emptyMap()))
     }
 
     @Test
@@ -71,10 +85,11 @@ class ContinueWatchingRewatchSeedsTest {
     private fun rewatchSeeds(
         seeds: List<WatchProgress> = listOf(finale),
         items: List<WatchProgress> = listOf(rewatched),
-        fullyWatchedIds: Set<String> = setOf(SHOW),
         enabled: Boolean = true,
+        daysCap: Int = 0,
+        nowMs: Long = 3_000L,
         hasAiredNext: (WatchProgress) -> Boolean = { false },
-    ) = rewatchSeedsForFinishedSeries(seeds, items, fullyWatchedIds, enabled, hasAiredNext)
+    ) = rewatchSeedCandidates(seeds, items, enabled, daysCap, nowMs, hasAiredNext)
 
     private fun episode(season: Int, episode: Int, lastWatched: Long) = testWatchProgress(
         SHOW, "series", videoId = "$SHOW:$season:$episode", season = season, episode = episode,

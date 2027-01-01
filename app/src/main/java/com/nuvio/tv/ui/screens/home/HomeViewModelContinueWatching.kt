@@ -384,14 +384,16 @@ internal fun HomeViewModel.loadContinueWatchingPipeline(
                 // run. A run whose series has no local seed at all is added as a seed, because with
                 // a provider owning the completed history there is nothing else to carry it.
                 val runSeeds = applyRewatchRunPositions(snapshot.nextUpSeeds, snapshot.rewatchRuns)
-                val rewatchSeeds = rewatchSeedsForFinishedSeries(
+                val rewatchSeeds = rewatchSeedCandidates(
                     seeds = runSeeds,
                     items = items,
-                    fullyWatchedIds = fullyWatchedSeriesIds.fullyWatchedSeriesIds.value,
                     enabled = snapshot.nextUpFromFurthestEpisode && !useTrackingProvider,
+                    daysCap = snapshot.daysCap,
+                    nowMs = System.currentTimeMillis(),
                     hasAiredNext = ::hasCachedAiredNext
                 )
-                forgetFinaleLookups(runSeeds, rewatchSeeds.keys, snapshot.showUnairedNextUp)
+                val furthestSeeds = runSeeds.filter { it.contentId in rewatchSeeds }.associateBy { it.contentId }
+                forgetMissingNextUps(furthestSeeds.values + rewatchSeeds.values, snapshot.showUnairedNextUp)
                 val nextUpSeeds = withRewatchSeeds(runSeeds, rewatchSeeds)
                 val daysCap = snapshot.daysCap
                 // Closing a run used to leave a dismissal under the card's content id. A new run of
@@ -753,7 +755,7 @@ internal fun HomeViewModel.loadContinueWatchingPipeline(
                     dismissedNextUp = dismissedNextUp,
                     showUnairedNextUp = showUnairedNextUp,
                     nextUpFromFurthestEpisode = nextUpFromFurthestEpisode,
-                    rewatchIds = rewatchSeeds.keys,
+                    furthestSeeds = furthestSeeds,
                     debug = debug,
                     onPartialUpdate = { partialNextUpItems ->
                         partialPublishMutex.withLock {
@@ -995,6 +997,8 @@ internal fun HomeViewModel.loadContinueWatchingPipeline(
                                         kotlinx.coroutines.yield()
                                         continue
                                     }
+                                    @Suppress("NAME_SHADOWING")
+                                    val seed = settleRewatchSeed(seed, furthestSeeds) ?: continue
                                     val item = buildNextUpItem(
                                         progress = seed,
                                         showUnairedNextUp = showUnairedNextUp,
@@ -1016,7 +1020,7 @@ internal fun HomeViewModel.loadContinueWatchingPipeline(
                                             resolvedOlderNextUpContentIds += seed.contentId
                                         }
                                         // Same mid-season case as the lightweight path.
-                                        if (seed.contentId !in rewatchSeeds &&
+                                        if (!isRewatchSeed(seed, furthestSeeds) &&
                                             seed.contentId in fullyWatchedSeriesIds.fullyWatchedSeriesIds.value &&
                                             fullyWatchedNextUpAction(item.info.hasAired) ==
                                             FullyWatchedNextUpAction.KEEP_AND_CLEAR_BADGE
@@ -1576,7 +1580,7 @@ private suspend fun HomeViewModel.buildLightweightNextUpItems(
     dismissedNextUp: Set<String>,
     showUnairedNextUp: Boolean,
     nextUpFromFurthestEpisode: Boolean = true,
-    rewatchIds: Set<String> = emptySet(),
+    furthestSeeds: Map<String, WatchProgress> = emptyMap(),
     debug: CwDebugSession? = null,
     onPartialUpdate: suspend (List<ContinueWatchingItem.NextUp>) -> Unit = {}
 ): List<ContinueWatchingItem.NextUp> = coroutineScope {
@@ -1700,9 +1704,10 @@ private suspend fun HomeViewModel.buildLightweightNextUpItems(
     // Batch partial updates: publish every N resolved items instead of after each one.
     val partialPublishBatchSize = (latestCompletedBySeries.size / 3).coerceIn(2, 8)
 
-    val jobs = latestCompletedBySeries.map { progress ->
+    val jobs = latestCompletedBySeries.map { candidate ->
         launch(Dispatchers.IO) {
             lookupSemaphore.withPermit {
+                val progress = settleRewatchSeed(candidate, furthestSeeds) ?: return@withPermit
                 processedContentIds.add(progress.contentId)
                 // Remap seed from Trakt numbering to addon numbering (for anime).
                 // Done here (after filters) so only ~5-10 seeds are remapped, not all 189.
@@ -1739,7 +1744,7 @@ private suspend fun HomeViewModel.buildLightweightNextUpItems(
                 }
                 noNextUpAfter.remove(buildNextUpSeedCacheKey(progress, showUnairedNextUp))
                 val fullyWatched = fullyWatchedSeriesIds.fullyWatchedSeriesIds.value
-                if (progress.contentId in fullyWatched && progress.contentId !in rewatchIds) {
+                if (progress.contentId in fullyWatched && !isRewatchSeed(progress, furthestSeeds)) {
                     // See [fullyWatchedNextUpAction] — never drop when a next episode exists.
                     when (fullyWatchedNextUpAction(nextUp.info.hasAired)) {
                         FullyWatchedNextUpAction.KEEP_AND_CLEAR_BADGE -> {

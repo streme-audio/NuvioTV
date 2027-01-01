@@ -6,6 +6,7 @@ import com.nuvio.tv.MainDispatcherRule
 import com.nuvio.tv.cachedInProgress
 import com.nuvio.tv.cachedNextUp
 import com.nuvio.tv.core.calendar.CalendarRepository
+import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.sync.StartupSyncService
 import com.nuvio.tv.data.local.AuthSessionNoticeDataStore
@@ -19,6 +20,8 @@ import com.nuvio.tv.data.local.TraktSettingsDataStore
 import com.nuvio.tv.data.local.WatchProgressSource
 import com.nuvio.tv.data.local.WatchedSeriesStateHolder
 import com.nuvio.tv.data.mediaserver.ServerCatalog
+import com.nuvio.tv.data.mediaserver.ServerMediaKind
+import com.nuvio.tv.data.mediaserver.meta
 import com.nuvio.tv.data.simkl.SimklSyncRepository
 import com.nuvio.tv.data.simkl.SimklSyncState
 import com.nuvio.tv.domain.model.ContinueWatchingSortMode
@@ -26,11 +29,14 @@ import com.nuvio.tv.domain.model.DetailImdbRatingsVisibility
 import com.nuvio.tv.domain.model.EpisodeShuffle
 import com.nuvio.tv.domain.model.EpisodeShuffleSettings
 import com.nuvio.tv.domain.model.LibrarySourceMode
+import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.TmdbSettings
+import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.domain.model.WatchedItem
 import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.domain.repository.LibraryRepository
+import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
 import com.nuvio.tv.inMemoryStoreFactory
 import com.nuvio.tv.profileManagerMock
@@ -443,7 +449,80 @@ class HomeProfileSwitchIsolationTest {
             }
         }
 
-    // Encore: rewatching a fully watched show with "Up Next From Furthest Episode" on.
+    // Encore: rewatching a finished show with "Up Next From Furthest Episode" on.
+    @Test
+    fun `a rewatched show without the watched mark offers the next episode`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            // Starting an episode again can take its checkmark away, so the show is not fully watched here.
+            val home = RewatchHome(
+                finale = 5, playedEpisode = 2, markedWatched = false,
+                watchedEpisodes = mapOf(REWATCH_ID to setOf(1 to 2, 1 to 3, 1 to 5))
+            )
+            home.start(this, prepare = { it.neverRevalidateRewatch() }) { vm ->
+                pumpUntil { home.card() != null }
+                assertEquals(1 to 3, home.nextUp())
+
+                home.runCycle(this) { vm.cwPipelineRefreshTrigger.value++ }
+                assertEquals(1 to 3, home.nextUp())
+                assertFalse(home.isMarkedWatched())
+            }
+        }
+
+    @Test
+    fun `a rewatch is offered once the show data is loaded`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val home = RewatchHome(markedWatched = false, loadedMeta = { NetworkResult.Success(rewatchAddonMeta(episodes = 3)) })
+            home.start(this) {
+                pumpUntil { home.card() != null }
+                assertEquals(1 to 2, home.nextUp())
+            }
+        }
+
+    @Test
+    fun `loaded show data with a new aired episode never shows the rewatch`() =
+        assertNewEpisodeWinsOnceLoaded((1..3).map { rewatchEpisode(1, lastWatched = 1_000L + it, id = "tt_other$it") })
+
+    @Test
+    fun `beyond the lookup limit loaded show data with a new aired episode never shows the rewatch`() =
+        assertNewEpisodeWinsOnceLoaded((1..32).map { rewatchEpisode(1, lastWatched = 9_000L + it, id = "tt_newer$it") })
+
+    private fun assertNewEpisodeWinsOnceLoaded(otherSeeds: List<WatchProgress>) = runTest(mainDispatcherRule.dispatcher) {
+        val home = RewatchHome(otherSeeds = otherSeeds, loadedMeta = { NetworkResult.Success(rewatchAddonMeta(episodes = 4)) })
+        home.start(this) { vm ->
+            val shown = CopyOnWriteArrayList<Pair<Int?, Int?>>()
+            backgroundScope.launch { vm._uiState.collect { home.nextUp()?.let(shown::add) } }
+            pumpUntil { home.card() != null }
+            assertFalse(home.isMarkedWatched())
+
+            home.runCycle(this) { vm.cwPipelineRefreshTrigger.value++ }
+            assertEquals(listOf(1 to 4), shown.distinct())
+        }
+    }
+
+    @Test
+    fun `a rewatch appears after show data that first failed to load`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            var response: NetworkResult<Meta> = NetworkResult.Error("offline")
+            val home = RewatchHome(markedWatched = false, loadedMeta = { response })
+            home.start(this, prepare = { vm ->
+                // An earlier lookup of this episode failed as well, for example with the setting off.
+                vm.cwNextUpResolutionCache[buildNextUpSeedCacheKey(rewatchEpisode(1, 2_000L), true)] = null
+                vm.neverRevalidateRewatch()
+            }) { vm ->
+                home.runCycle(this) { vm.cwPipelineRefreshTrigger.value++ }
+                assertEquals(null, home.card())
+                assertTrue("the load must have failed", "series:$REWATCH_ID" in vm.cwMetaNegativeCacheTimestamps)
+
+                response = NetworkResult.Success(rewatchAddonMeta(episodes = 3))
+                vm.cwMetaNegativeCacheTimestamps["series:$REWATCH_ID"] = -10 * 60_000L // past the five-minute limit
+                home.runCycle(this) { vm.cwPipelineRefreshTrigger.value++ }
+                assertEquals(1 to 2, home.nextUp())
+            }
+        }
+
+    @Test
+    fun `a rewatch older than the day limit is ignored`() = assertRewatchIgnored { RewatchHome(daysCap = 60) }
+
     @Test
     fun `finishing an episode of a fully watched show offers the next one and keeps the watched mark`() =
         runTest(mainDispatcherRule.dispatcher) {
@@ -544,9 +623,16 @@ class HomeProfileSwitchIsolationTest {
         otherSeeds: List<WatchProgress> = emptyList(),
         playedEpisode: Int = 1,
         fromFurthestEpisode: Boolean = true,
-        tracker: Boolean = false
+        tracker: Boolean = false,
+        private val finale: Int = 3,
+        private val markedWatched: Boolean = true,
+        // Empty by default, so the badge check cannot put back a mark the pipeline wrongly removed.
+        watchedEpisodes: Map<String, Set<Pair<Int, Int>>> = emptyMap(),
+        /** The answer to a request for the show data; without it that data is in memory from the start. */
+        private val loadedMeta: (() -> NetworkResult<Meta>)? = null,
+        daysCap: Int = TraktSettingsDataStore.CONTINUE_WATCHING_DAYS_CAP_ALL
     ) {
-        val seeds = MutableStateFlow(listOf(rewatchEpisode(3, lastWatched = 1_000L)) + otherSeeds)
+        val seeds = MutableStateFlow(listOf(rewatchEpisode(finale, lastWatched = 1_000L)) + otherSeeds)
         val played = MutableStateFlow(listOf(rewatchEpisode(playedEpisode, lastWatched = 2_000L)))
         private val saved = MutableStateFlow<List<CachedNextUpItem>>(emptyList())
         private val saves = AtomicInteger(0)
@@ -563,19 +649,26 @@ class HomeProfileSwitchIsolationTest {
             every { it.activeProviderContinueWatchingCutoffEpochMs(any(), any()) } returns null
             every { it.shouldUseAsNextUpSeed(any(), any()) } answers { firstArg<WatchProgress>().isCompleted() }
             coEvery { it.prepareNextUpSeed(any()) } answers { firstArg() }
-            // No episodes, so the badge check cannot put back a mark the pipeline wrongly removed.
-            coEvery { it.getWatchedShowEpisodes() } returns emptyMap()
+            coEvery { it.getWatchedShowEpisodes() } returns watchedEpisodes
+        }
+        private val metaRepo = mockk<MetaRepository>(relaxed = true) {
+            loadedMeta?.let { answer ->
+                every { getMetaFromPrimaryAddon(any(), REWATCH_ID) } answers { flowOf(answer()) }
+                every { getMetaFromAllAddons(any(), REWATCH_ID, any()) } answers { flowOf(answer()) }
+            }
         }
         private val vm = newViewModel(
-            profileManagerMock(), cache, watchProgressRepository = repo, fromFurthestEpisode = fromFurthestEpisode
+            profileManagerMock(), cache, watchProgressRepository = repo,
+            fromFurthestEpisode = fromFurthestEpisode, metaRepository = metaRepo, daysCap = daysCap
         )
 
         suspend fun start(scope: TestScope, prepare: (HomeViewModel) -> Unit = {}, block: suspend (HomeViewModel) -> Unit) =
             withViewModel(vm) {
                 scope.runCurrent()
                 vm.watchedSeriesStateHolder.loadFromDisk(1)
-                vm.watchedSeriesStateHolder.update(setOf(REWATCH_ID))
-                seeds.value.forEach { vm.cwMetaCache["series:${it.contentId}"] = rewatchMeta(it.contentId, episodes = 3) }
+                if (markedWatched) vm.watchedSeriesStateHolder.update(setOf(REWATCH_ID))
+                seeds.value.filter { loadedMeta == null || it.contentId != REWATCH_ID }
+                    .forEach { vm.cwMetaCache["series:${it.contentId}"] = rewatchMeta(it.contentId, episodes = finale) }
                 prepare(vm)
                 resolved.value = true
                 block(vm)
@@ -609,6 +702,16 @@ class HomeProfileSwitchIsolationTest {
     private fun rewatchEpisode(episode: Int, lastWatched: Long, percent: Float = 100f, id: String = REWATCH_ID) = testWatchProgress(
         id, "series", videoId = "$id:1:$episode", season = 1, episode = episode, lastWatched = lastWatched, progressPercent = percent
     )
+
+    private fun rewatchAddonMeta(episodes: Int) = meta(
+        REWATCH_ID, ServerMediaKind.SERIES, "Show",
+        (1..episodes).map { Video("$REWATCH_ID:1:$it", "Ep $it", "2020-01-0$it", thumbnail = null, season = 1, episode = it, overview = null) }
+    )
+
+    /** What Nuvio stores for a show that is not fully watched: its deadline never passes. */
+    private fun HomeViewModel.neverRevalidateRewatch() {
+        watchedSeriesStateHolder.updateIdsWithValidation(setOf(REWATCH_ID), 1, mapOf(REWATCH_ID to Long.MAX_VALUE), forceValidation = true) { it }
+    }
 
     private fun rewatchMeta(id: String, episodes: Int) = sampleMeta(id, id, (1..episodes).map { video(id, it) })
 
@@ -688,7 +791,9 @@ class HomeProfileSwitchIsolationTest {
         watchProgressSource: MutableStateFlow<WatchProgressSource> = MutableStateFlow(WatchProgressSource.NUVIO_SYNC),
         watchedSeriesProfileManager: ProfileManager = profileManager,
         showUnaired: Boolean = true,
-        fromFurthestEpisode: Boolean = false
+        fromFurthestEpisode: Boolean = false,
+        metaRepository: MetaRepository = mockk(relaxed = true),
+        daysCap: Int = TraktSettingsDataStore.CONTINUE_WATCHING_DAYS_CAP_ALL
     ): HomeViewModel {
         val layoutPrefs = mockk<LayoutPreferenceDataStore>(relaxed = true) {
             every { heroCatalogSelections } returns MutableStateFlow(emptyList())
@@ -700,7 +805,7 @@ class HomeProfileSwitchIsolationTest {
         }
         val traktPrefs = mockk<TraktSettingsDataStore>(relaxed = true) {
             every { this@mockk.watchProgressSource } returns watchProgressSource
-            every { continueWatchingDaysCap } returns MutableStateFlow(TraktSettingsDataStore.CONTINUE_WATCHING_DAYS_CAP_ALL)
+            every { continueWatchingDaysCap } returns MutableStateFlow(daysCap)
             every { this@mockk.dismissedNextUpKeys } returns dismissedNextUpKeys
         }
         return HomeViewModel(
@@ -715,7 +820,7 @@ class HomeProfileSwitchIsolationTest {
                 every { sourceMode } returns MutableStateFlow(LibrarySourceMode.LOCAL)
                 every { listTabs } returns MutableStateFlow(emptyList())
             },
-            mockk(relaxed = true), episodeShuffleStore, EpisodeShuffle(), mockk(relaxed = true), layoutPrefs,
+            metaRepository, episodeShuffleStore, EpisodeShuffle(), mockk(relaxed = true), layoutPrefs,
             mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), traktPrefs,
             mockk<AuthSessionNoticeDataStore>(relaxed = true) { every { pendingNotice } returns MutableStateFlow(null) },
             mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
