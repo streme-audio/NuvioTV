@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Nuvio's launch animation writes out "Nuvio". Without one the app shows its plain startup screen, which has our
+         wordmark; the transparent icon keeps Nuvio's logo away before that. Same names as in src/main. -->
+    <style name="Theme.MyApplication.Launcher" parent="Theme.SplashScreen">
+        <item name="android:windowFullscreen">true</item>
+        <item name="windowSplashScreenBackground">@color/splash_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+        <item name="postSplashScreenTheme">@style/Theme.MyApplication</item>
+    </style>
+
+    <style name="Theme.MyApplication.Launcher.ArcticBlue" />
+    <style name="Theme.MyApplication.Launcher.Emerald" />
+    <style name="Theme.MyApplication.Launcher.RoseGold" />
+    <style name="Theme.MyApplication.Launcher.Copper" />
+    <style name="Theme.MyApplication.Launcher.Graphite" />
+</resources>

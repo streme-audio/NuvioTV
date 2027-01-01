@@ -38,7 +38,8 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 ## 4. Name and artwork
 
 - **Files:** only `app/src/fullRelease/res`, which overrides Nuvio's resources with the same names. No Nuvio file is changed.
-- **When porting:** look for new icon, banner or logo resources upstream that need an Encore version.
+- **Start screen:** since 1.2 Nuvio plays an animation that writes out "Nuvio" (`raw/splash*.json`, `ic_splash_logo*`). Our `values/themes.xml` repeats the launcher themes without `launchAnimation` and with a transparent icon, so the app shows its plain start screen with our wordmark, as in 1.1.1.
+- **When porting:** look for new icon, banner or logo resources upstream that need an Encore version, also in `raw/` and in `themes.xml`. A new launcher colour needs an empty style in our `themes.xml`; compare the items of `Theme.MyApplication.Launcher` with Nuvio's.
 - **Logo:** Nuvio's play mark, redrawn, with an echo of its outline to the right to show that Encore is a fork. The echo is coral; the colour themes use a matching tint. The wordmark images are 1328x344, wider than Nuvio's 1085x344, because the app sizes them by height.
 - **Lettering:** drawn for Encore to match Nuvio's; no font is used.
 - **Repository page:** GitHub shows `.github/README.md` instead of Nuvio's `README.md`, which stays unchanged.
