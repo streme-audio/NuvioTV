@@ -12,7 +12,7 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 - **Must stay true:** nothing is requested when "Use Ratings on Hero" is off; a failed or slow lookup never holds the row back for more than a few seconds or changes it; all lookups start together so the loader batches them; ratings alone never count as enrichment, so Nuvio saves and retries items exactly as without them, and ratings already on screen stay there while a new cycle runs.
 - **Tests:** `ContinueWatchingRatingsEnrichmentTest`, `ContinueWatchingRatingsTimeoutTest`, `ModernHomeHeroRatingsTest`, `MDBListRepositoryTest`.
 - **Known limit:** turning the option on reaches Continue Watching at the next progress change or restart. Choosing other providers reaches a card that already has ratings at its next episode or a restart.
-- **When porting:** `MDBListRatingsForItem.kt` copies the media type mapping and `ContinueWatchingRatings.kt` the on/off check, so compare them with upstream. In 1.2 the block that saves the overlays also clears `cwDiskSeededNextUpOverlayIds`; all of it must stay behind `onlyRatingsAdded`.
+- **When porting:** `MDBListRatingsForItem.kt` copies the media type mapping and `ContinueWatchingRatings.kt` the on/off check, so compare them with upstream. The block that saves the overlays also clears `cwDiskSeededNextUpOverlayIds`; all of it must stay behind `onlyRatingsAdded`. Nuvio's own `enriched !== item` rule earlier in that function stays as it is.
 - **Drop when:** upstream fills `mdbListRatings` for Continue Watching.
 
 ## 2. Trakt sign-in without a client secret, on auth.trakt.tv
@@ -65,12 +65,13 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 
 - **For the user:** after pressing Install the button shows a spinner and the banner says "Installing". More presses do nothing. Cancelling Android's confirmation just returns to the Install button.
 - **Why:** copying the APK takes about 1.5 s with nothing on screen. A second press landed on Android's confirmation and cancelled it, and Encore then asked again without dex metadata.
+- **When it shows:** only with Nuvio's setting "Optimize updates during install" on (off by default since 1.2). With it off, Install opens Android's installer screen at once.
 - **Files:** `updater/UpdateInstallProgress.kt` (ours), a few lines in `ApkInstaller.kt`, `UpdateInstallResultReceiver.kt` and `ui/UpdateBanner.kt`.
-- **Must stay true:** the button keeps its size and focus; a cancelled install is not retried; it can never stay stuck (it frees itself after 30 s with the app in front); a background install shows nothing.
+- **Must stay true:** the button keeps its size and focus; a cancelled install frees the button, a cancelled background install does not touch it; it can never stay stuck (it frees itself after 30 s with the app in front); a background install shows nothing.
 - **Tests:** `UpdateInstallResultReceiverTest`.
 - **Known limit:** a stray press can still close Android's own confirmation.
-- **When porting:** `UpdateInstallProgress.start()` stays first in `install` for user installs, and `finish()` stays after `startActivity` in `launchSystemInstaller`. Nuvio 1.2 adds its own `STATUS_FAILURE_ABORTED` branch to the receiver's `when`: keep that branch, drop our early return, and call `UpdateInstallProgress.finish()` in the branch for user installs. 1.2 also sends installs to the system installer by default, without `install`, so no spinner shows there.
-- **Drop when:** the cancel part once on Nuvio 1.2, which does it itself in the receiver's `when`; the early return must go then, because it skips `UpdateRelaunchReceiver.cancelReopen`. The loading state when upstream shows one.
+- **When porting:** `UpdateInstallProgress.start()` stays first in `install` for user installs, and `finish()` stays after `startActivity` in `launchSystemInstaller`, and for user installs in the receiver's `STATUS_FAILURE_ABORTED` branch, next to Nuvio's `UpdateRelaunchReceiver.cancelReopen`.
+- **Drop when:** upstream shows a loading state. Not asking again after a cancel is Nuvio's own since 1.2.
 
 ## Build settings
 

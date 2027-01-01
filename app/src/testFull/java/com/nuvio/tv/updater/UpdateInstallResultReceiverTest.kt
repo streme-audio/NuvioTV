@@ -11,6 +11,7 @@ import io.mockk.verify
 import java.io.File
 import org.junit.After
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -21,7 +22,7 @@ class UpdateInstallResultReceiverTest {
 
     @Before
     fun setUp() {
-        mockkObject(ApkInstaller)
+        mockkObject(ApkInstaller, UpdateRelaunchReceiver.Companion)
         every { ApkInstaller.install(any(), any(), any(), any()) } returns Unit
         every { ApkInstaller.launchSystemInstaller(any(), any()) } returns Unit
         UpdateInstallProgress.start()
@@ -29,7 +30,7 @@ class UpdateInstallResultReceiverTest {
 
     @After
     fun tearDown() {
-        unmockkObject(ApkInstaller)
+        unmockkObject(ApkInstaller, UpdateRelaunchReceiver.Companion)
         UpdateInstallProgress.finish()
         apkFile.delete()
     }
@@ -41,6 +42,14 @@ class UpdateInstallResultReceiverTest {
         verify(exactly = 0) { ApkInstaller.install(any(), any(), any(), any()) }
         verify(exactly = 0) { ApkInstaller.launchSystemInstaller(any(), any()) }
         assertFalse(UpdateInstallProgress.installing.value)
+        verify(exactly = 1) { UpdateRelaunchReceiver.cancelReopen(context) }
+    }
+
+    @Test
+    fun `an abandoned background install leaves the button of a user install alone`() {
+        receive(PackageInstaller.STATUS_FAILURE_ABORTED, background = true)
+
+        assertTrue(UpdateInstallProgress.installing.value)
     }
 
     @Test
@@ -50,12 +59,12 @@ class UpdateInstallResultReceiverTest {
         verify(exactly = 1) { ApkInstaller.install(context, apkFile.absoluteFile, false, false) }
     }
 
-    /** Delivers the result of a user-started session that carried dex metadata. */
-    private fun receive(status: Int) {
+    /** Delivers the result of a session that carried dex metadata. */
+    private fun receive(status: Int, background: Boolean = false) {
         val intent = mockk<Intent>()
         every { intent.getIntExtra(PackageInstaller.EXTRA_STATUS, any()) } returns status
         every { intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, any()) } returns 1
-        every { intent.getBooleanExtra("com.nuvio.tv.updater.BACKGROUND", any()) } returns false
+        every { intent.getBooleanExtra("com.nuvio.tv.updater.BACKGROUND", any()) } returns background
         every { intent.getBooleanExtra("com.nuvio.tv.updater.WITH_DEX_METADATA", any()) } returns true
         every { intent.getStringExtra("com.nuvio.tv.updater.APK_PATH") } returns apkFile.absolutePath
         every { intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) } returns null
