@@ -10,6 +10,7 @@ import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.sync.StartupSyncService
 import com.nuvio.tv.data.local.AuthSessionNoticeDataStore
 import com.nuvio.tv.data.local.CachedInProgressItem
+import com.nuvio.tv.data.local.CachedNextUpItem
 import com.nuvio.tv.data.local.ContinueWatchingEnrichmentCache
 import com.nuvio.tv.data.local.EpisodeShuffleProfile
 import com.nuvio.tv.data.local.EpisodeShuffleStore
@@ -26,6 +27,7 @@ import com.nuvio.tv.domain.model.EpisodeShuffle
 import com.nuvio.tv.domain.model.EpisodeShuffleSettings
 import com.nuvio.tv.domain.model.LibrarySourceMode
 import com.nuvio.tv.domain.model.TmdbSettings
+import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.domain.model.WatchedItem
 import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.domain.repository.LibraryRepository
@@ -70,6 +72,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HomeProfileSwitchIsolationTest {
@@ -440,6 +443,175 @@ class HomeProfileSwitchIsolationTest {
             }
         }
 
+    // Encore: rewatching a fully watched show with "Up Next From Furthest Episode" on.
+    @Test
+    fun `finishing an episode of a fully watched show offers the next one and keeps the watched mark`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val home = RewatchHome()
+            home.start(this) { vm ->
+                pumpUntil { home.card() != null }
+                assertEquals(1 to 2, home.nextUp())
+                assertTrue(home.isMarkedWatched())
+
+                home.runCycle(this) { vm.cwPipelineRefreshTrigger.value++ }
+                assertEquals(1 to 2, home.nextUp())
+                assertTrue(home.isMarkedWatched())
+            }
+        }
+
+    @Test
+    fun `a rewatched show beyond the lookup limit keeps the watched mark`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val newerShows = (1..32).map { rewatchEpisode(1, lastWatched = 9_000L + it, id = "tt_newer$it") }
+            val home = RewatchHome(otherSeeds = newerShows)
+            home.start(this) {
+                pumpUntil { home.card() != null }
+                assertEquals(1 to 2, home.nextUp())
+                assertTrue(home.isMarkedWatched())
+            }
+        }
+
+    @Test
+    fun `a new aired episode takes over from the rewatch and clears the watched mark`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val home = RewatchHome()
+            home.start(this) { vm ->
+                pumpUntil { home.card() != null }
+                assertEquals(1 to 2, home.nextUp())
+
+                vm.cwMetaCache["series:$REWATCH_ID"] = rewatchMeta(REWATCH_ID, episodes = 4)
+                home.runCycle(this) { vm.cwPipelineRefreshTrigger.value++ }
+                assertEquals(1 to 4, home.nextUp())
+                assertFalse(home.isMarkedWatched())
+            }
+        }
+
+    @Test
+    fun `starting the offered episode of a rewatch shows it once, in progress`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val home = RewatchHome()
+            home.start(this) {
+                pumpUntil { home.card() != null }
+                assertEquals(1 to 2, home.nextUp())
+
+                home.runCycle(this) { home.played.value = listOf(rewatchEpisode(2, lastWatched = 3_000L, percent = 40f)) }
+                val progress = (home.card() as ContinueWatchingItem.InProgress).progress
+                assertEquals(1 to 2, progress.season to progress.episode)
+            }
+        }
+
+    @Test
+    fun `a rewatch that reaches the finale leaves the row`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val other = rewatchEpisode(1, lastWatched = 500L, id = "tt_other")
+            val home = RewatchHome(otherSeeds = listOf(other), playedEpisode = 2)
+            home.start(this, prepare = { vm ->
+                // The finale was looked up earlier in this session, and the show is not due for another check.
+                vm.cwNextUpResolutionCache[buildNextUpSeedCacheKey(rewatchEpisode(3, 1_000L), true)] = null
+                vm.watchedSeriesStateHolder.updateIdsWithValidation(setOf(REWATCH_ID), 1, forceValidation = true) { it }
+            }) {
+                pumpUntil { home.card() != null }
+                assertEquals(1 to 3, home.nextUp())
+                home.awaitSaved(this) { saved -> saved.any { it.contentId == REWATCH_ID } }
+
+                home.runCycle(this) {
+                    val finale = rewatchEpisode(3, lastWatched = 3_000L)
+                    home.seeds.value = listOf(finale, other)
+                    home.played.value = listOf(finale)
+                }
+                assertEquals(null, home.card())
+                assertTrue(home.isMarkedWatched())
+            }
+        }
+
+    @Test
+    fun `the setting off ignores the rewatch`() = assertRewatchIgnored { RewatchHome(fromFurthestEpisode = false) }
+
+    @Test
+    fun `a tracker as source ignores the rewatch`() = assertRewatchIgnored { RewatchHome(tracker = true) }
+
+    private fun assertRewatchIgnored(newHome: () -> RewatchHome) = runTest(mainDispatcherRule.dispatcher) {
+        val home = newHome()
+        home.start(this) { vm ->
+            home.runCycle(this) { vm.cwPipelineRefreshTrigger.value++ }
+            assertEquals(null, home.card())
+            assertTrue(home.isMarkedWatched())
+        }
+    }
+
+    /** Home with a fully watched show of three episodes, of which an early one was finished again. */
+    private inner class RewatchHome(
+        otherSeeds: List<WatchProgress> = emptyList(),
+        playedEpisode: Int = 1,
+        fromFurthestEpisode: Boolean = true,
+        tracker: Boolean = false
+    ) {
+        val seeds = MutableStateFlow(listOf(rewatchEpisode(3, lastWatched = 1_000L)) + otherSeeds)
+        val played = MutableStateFlow(listOf(rewatchEpisode(playedEpisode, lastWatched = 2_000L)))
+        private val saved = MutableStateFlow<List<CachedNextUpItem>>(emptyList())
+        private val saves = AtomicInteger(0)
+        private val resolved = MutableStateFlow(false)
+        private val cache = emptyCwCache().also {
+            coEvery { it.getNextUpSnapshot(any()) } answers { saved.value }
+            coEvery { it.saveNextUpSnapshot(any(), any(), any()) } answers { saved.value = firstArg(); saves.incrementAndGet(); Unit }
+        }
+        private val repo = defaultWatchProgressRepository().also {
+            every { it.progressProviderResolved } returns resolved
+            every { it.allProgress } returns played
+            every { it.observeNextUpSeeds() } returns seeds
+            every { it.hasActiveTrackingProgressProvider() } returns tracker
+            every { it.activeProviderContinueWatchingCutoffEpochMs(any(), any()) } returns null
+            every { it.shouldUseAsNextUpSeed(any(), any()) } answers { firstArg<WatchProgress>().isCompleted() }
+            coEvery { it.prepareNextUpSeed(any()) } answers { firstArg() }
+            // No episodes, so the badge check cannot put back a mark the pipeline wrongly removed.
+            coEvery { it.getWatchedShowEpisodes() } returns emptyMap()
+        }
+        private val vm = newViewModel(
+            profileManagerMock(), cache, watchProgressRepository = repo, fromFurthestEpisode = fromFurthestEpisode
+        )
+
+        suspend fun start(scope: TestScope, prepare: (HomeViewModel) -> Unit = {}, block: suspend (HomeViewModel) -> Unit) =
+            withViewModel(vm) {
+                scope.runCurrent()
+                vm.watchedSeriesStateHolder.loadFromDisk(1)
+                vm.watchedSeriesStateHolder.update(setOf(REWATCH_ID))
+                seeds.value.forEach { vm.cwMetaCache["series:${it.contentId}"] = rewatchMeta(it.contentId, episodes = 3) }
+                prepare(vm)
+                resolved.value = true
+                block(vm)
+            }
+
+        /** Applies [change] and waits for the cycle it starts to save its row. */
+        fun runCycle(scope: TestScope, change: () -> Unit) {
+            awaitIdle(scope)
+            val before = saves.get()
+            change()
+            scope.pumpUntil { saves.get() > before }
+            assertTrue("the cycle must have saved its row", saves.get() > before)
+            awaitIdle(scope)
+        }
+
+        fun awaitSaved(scope: TestScope, done: (List<CachedNextUpItem>) -> Boolean) {
+            scope.pumpUntil { done(saved.value) }
+            assertTrue("the row must have been saved", done(saved.value))
+        }
+
+        private fun awaitIdle(scope: TestScope) = scope.pumpUntil(steps = 15) { false }
+
+        fun card() = vm._uiState.value.continueWatchingItems.filter { it.contentId() == REWATCH_ID }
+            .also { assertTrue("one card per show", it.size <= 1) }.firstOrNull()
+
+        fun nextUp() = (card() as? ContinueWatchingItem.NextUp)?.info?.let { it.season to it.episode }
+
+        fun isMarkedWatched() = REWATCH_ID in vm.watchedSeriesStateHolder.fullyWatchedSeriesIds.value
+    }
+
+    private fun rewatchEpisode(episode: Int, lastWatched: Long, percent: Float = 100f, id: String = REWATCH_ID) = testWatchProgress(
+        id, "series", videoId = "$id:1:$episode", season = 1, episode = episode, lastWatched = lastWatched, progressPercent = percent
+    )
+
+    private fun rewatchMeta(id: String, episodes: Int) = sampleMeta(id, id, (1..episodes).map { video(id, it) })
+
     private class QueuedSwitchProfileFlow(initial: Int) : StateFlow<Int> {
         private val delivered = MutableStateFlow(initial)
         @Volatile private var current = initial
@@ -515,14 +687,15 @@ class HomeProfileSwitchIsolationTest {
         dismissedNextUpKeys: Flow<Set<String>> = MutableStateFlow(emptySet()),
         watchProgressSource: MutableStateFlow<WatchProgressSource> = MutableStateFlow(WatchProgressSource.NUVIO_SYNC),
         watchedSeriesProfileManager: ProfileManager = profileManager,
-        showUnaired: Boolean = true
+        showUnaired: Boolean = true,
+        fromFurthestEpisode: Boolean = false
     ): HomeViewModel {
         val layoutPrefs = mockk<LayoutPreferenceDataStore>(relaxed = true) {
             every { heroCatalogSelections } returns MutableStateFlow(emptyList())
             every { showUnairedNextUp } returns MutableStateFlow(showUnaired)
             every { showPremieresInCw } returns MutableStateFlow(false)
             every { continueWatchingSortMode } returns MutableStateFlow(ContinueWatchingSortMode.DEFAULT)
-            every { nextUpFromFurthestEpisode } returns MutableStateFlow(false)
+            every { nextUpFromFurthestEpisode } returns MutableStateFlow(fromFurthestEpisode)
             every { detailImdbRatingsVisibility } returns MutableStateFlow(DetailImdbRatingsVisibility.SHOW_ALL)
         }
         val traktPrefs = mockk<TraktSettingsDataStore>(relaxed = true) {
@@ -561,5 +734,9 @@ class HomeProfileSwitchIsolationTest {
             it.currentTmdbSettings = TmdbSettings(enabled = false)
             created += it
         }
+    }
+
+    private companion object {
+        const val REWATCH_ID = "tt1234567"
     }
 }

@@ -383,7 +383,16 @@ internal fun HomeViewModel.loadContinueWatchingPipeline(
                 // the seed it is given, and with the run as the seed that is the next step of the
                 // run. A run whose series has no local seed at all is added as a seed, because with
                 // a provider owning the completed history there is nothing else to carry it.
-                val nextUpSeeds = applyRewatchRunPositions(snapshot.nextUpSeeds, snapshot.rewatchRuns)
+                val runSeeds = applyRewatchRunPositions(snapshot.nextUpSeeds, snapshot.rewatchRuns)
+                val rewatchSeeds = rewatchSeedsForFinishedSeries(
+                    seeds = runSeeds,
+                    items = items,
+                    fullyWatchedIds = fullyWatchedSeriesIds.fullyWatchedSeriesIds.value,
+                    enabled = snapshot.nextUpFromFurthestEpisode && !useTrackingProvider,
+                    hasAiredNext = ::hasCachedAiredNext
+                )
+                forgetFinaleLookups(runSeeds, rewatchSeeds.keys, snapshot.showUnairedNextUp)
+                val nextUpSeeds = withRewatchSeeds(runSeeds, rewatchSeeds)
                 val daysCap = snapshot.daysCap
                 // Closing a run used to leave a dismissal under the card's content id. A new run of
                 // the same title opened on Simkl is a running run, so it outranks that dismissal.
@@ -744,6 +753,7 @@ internal fun HomeViewModel.loadContinueWatchingPipeline(
                     dismissedNextUp = dismissedNextUp,
                     showUnairedNextUp = showUnairedNextUp,
                     nextUpFromFurthestEpisode = nextUpFromFurthestEpisode,
+                    rewatchIds = rewatchSeeds.keys,
                     debug = debug,
                     onPartialUpdate = { partialNextUpItems ->
                         partialPublishMutex.withLock {
@@ -1006,7 +1016,8 @@ internal fun HomeViewModel.loadContinueWatchingPipeline(
                                             resolvedOlderNextUpContentIds += seed.contentId
                                         }
                                         // Same mid-season case as the lightweight path.
-                                        if (seed.contentId in fullyWatchedSeriesIds.fullyWatchedSeriesIds.value &&
+                                        if (seed.contentId !in rewatchSeeds &&
+                                            seed.contentId in fullyWatchedSeriesIds.fullyWatchedSeriesIds.value &&
                                             fullyWatchedNextUpAction(item.info.hasAired) ==
                                             FullyWatchedNextUpAction.KEEP_AND_CLEAR_BADGE
                                         ) {
@@ -1565,6 +1576,7 @@ private suspend fun HomeViewModel.buildLightweightNextUpItems(
     dismissedNextUp: Set<String>,
     showUnairedNextUp: Boolean,
     nextUpFromFurthestEpisode: Boolean = true,
+    rewatchIds: Set<String> = emptySet(),
     debug: CwDebugSession? = null,
     onPartialUpdate: suspend (List<ContinueWatchingItem.NextUp>) -> Unit = {}
 ): List<ContinueWatchingItem.NextUp> = coroutineScope {
@@ -1727,7 +1739,7 @@ private suspend fun HomeViewModel.buildLightweightNextUpItems(
                 }
                 noNextUpAfter.remove(buildNextUpSeedCacheKey(progress, showUnairedNextUp))
                 val fullyWatched = fullyWatchedSeriesIds.fullyWatchedSeriesIds.value
-                if (progress.contentId in fullyWatched) {
+                if (progress.contentId in fullyWatched && progress.contentId !in rewatchIds) {
                     // See [fullyWatchedNextUpAction] — never drop when a next episode exists.
                     when (fullyWatchedNextUpAction(nextUp.info.hasAired)) {
                         FullyWatchedNextUpAction.KEEP_AND_CLEAR_BADGE -> {

@@ -76,6 +76,24 @@ Encore is a small series of commits on top of a **stable** Nuvio tag. For a new 
 - **When porting:** `UpdateInstallProgress.start()` stays first in `install` for user installs, and `finish()` stays after `startActivity` in `launchSystemInstaller`, and for user installs in the receiver's `STATUS_FAILURE_ABORTED` branch, next to Nuvio's `UpdateRelaunchReceiver.cancelReopen`.
 - **Drop when:** upstream shows a loading state. Not asking again after a cancel is Nuvio's own since 1.2.
 
+## 7. Rewatching a finished show in Continue Watching
+
+- **For the user:** with "Up Next From Furthest Episode" on, finishing an episode of a fully watched show puts the next episode in Continue Watching. A show with unwatched episodes still continues from the furthest one.
+- **Why:** with that setting Nuvio offers the episode after the furthest watched one. For a fully watched show that is the finale, so there is no card.
+- **Files:** `ui/screens/home/ContinueWatchingRewatchSeeds.kt` (ours) and a few lines in `HomeViewModelContinueWatching.kt`, which section 1 also changes: in `loadContinueWatchingPipeline` directly after `applyRewatchRunPositions`, one parameter of `buildLightweightNextUpItems`, and a condition before both calls of `clearStaleFullyWatchedForAiredNextUp`.
+- **Must stay true:** with the setting off, or a tracker as progress source, nothing changes; a show that is not marked fully watched is never changed; a rewatch never removes the watched mark (Nuvio does that when a next episode exists, hence the two conditions); a half-watched episode still wins; a known aired episode after the finale wins over the rewatch, and then Nuvio clears the mark as usual; a rewatch that reaches the finale leaves the row (`forgetFinaleLookups` is there for that: without it the saved card of the finale can stay); nothing extra is requested.
+- **Tests:** `ContinueWatchingRewatchSeedsTest`, and the tests with `RewatchHome` in `HomeProfileSwitchIsolationTest` (Nuvio's file, because its helpers are private).
+- **Known limits:**
+  - Nuvio Sync only. With a tracker as progress source the row behaves as in Nuvio.
+  - It works once Nuvio has marked the show fully watched, so after a fresh install it can take one more refresh or a restart.
+  - Nothing wakes the row at airtime during a rewatch: a new episode appears at the next refresh (after watching something, or a restart), and only once the show data in memory has it. If Nuvio confirmed less than a day earlier that nothing follows the finale, and the episode had no known date then, the show can be missing from the row until that day is over.
+  - A preview of a coming season gives way to the rewatch.
+  - Watching a skipped old episode last looks like a rewatch. Remove the card by hand.
+  - The play button on the detail page keeps Nuvio's choice.
+- **Other apps on the device:** the same row feeds Android's Watch Next, so the card appears there too. Ids and format do not change.
+- **When porting:** the replacement has to happen before anything else reads `nextUpSeeds`. Nuvio's open pull request 2855 drops next episodes that are already watched; it may merge cleanly and still remove these cards, so exempt the rewatch ids there.
+- **Drop when:** Nuvio follows a rewatch of a fully watched show with this setting on, for Nuvio Sync.
+
 ## Build settings
 
 Not in the repository: `local.properties` needs `NUVIO_SUPABASE_URL` and `NUVIO_SUPABASE_ANON_KEY` (Nuvio's public client values, see nuvio.tv/docs/server-api), `AVATAR_PUBLIC_BASE_URL`, `INTRODB_API_URL`, `TRAKT_CLIENT_ID` and the `DOVI_*` flags from `local.example.properties`.

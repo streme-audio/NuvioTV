@@ -16,6 +16,7 @@
 Encore is the latest stable Nuvio with a few changes on top:
 
 - **Ratings in Continue Watching:** the MDBList ratings you chose also appear at the top of Home for the title you are watching.
+- **Rewatching in Continue Watching:** finish an episode of a show you have already seen completely, and the next one appears, also with "Up Next From Furthest Episode" on. Works with Nuvio Sync as progress source.
 - **Trakt sign-in:** uses Trakt's new sign-in address and needs no client secret.
 - **Its own app:** installs beside Nuvio, with its own name, logo and updates.
 
