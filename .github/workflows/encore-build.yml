@@ -1,4 +1,5 @@
-# Builds, signs and publishes Encore, looks daily for a new Nuvio release, and lets Claude repair an update that fails.
+# Builds, signs and publishes Encore, looks daily for a new Nuvio release, and lets Claude review each new Nuvio version
+# before it is published, or repair it when it fails.
 # See "Automatic builds" in FORK.md. Steps marked with & are used again further down, where they are called with *.
 name: Build Encore
 
@@ -109,9 +110,9 @@ jobs:
             elif [[ $mode == daily && $branch == true ]]; then
               skip "A repair for Nuvio $tag already exists, see its pull request."
             elif [[ $issue == true || $branch == true ]]; then
-              echo "::notice::Nuvio $tag was already tried, so a failure is not repaired."
+              echo "::notice::Nuvio $tag was already tried, so Claude does not review or repair it."
             elif [[ ! "$tag" =~ $stable || ( "$publish" == true && "$number" == 1 ) ]]; then
-              repair=true # a merged repair is always published as +personal.1
+              repair=true # also the review; a merged repair is always published as +personal.1
             fi
           fi
           printf '%s\n' "build=$build" "repair=$repair" "nuvio_tag=$tag" "nuvio_sha=$sha" "encore_build=$number" "publish=$publish" >> "$GITHUB_OUTPUT"
@@ -278,9 +279,12 @@ jobs:
 
   # Holds the signing key, so it runs no repository code: no checkout, no Gradle.
   sign:
-    needs: [check, build]
-    # Not the job's result: with continue-on-error a failed build may count as a success.
-    if: ${{ needs.build.outputs.version_name != '' }}
+    needs: [check, build, repair]
+    # A version that Claude has to review waits for its "ok". Not the build's result: with continue-on-error a failed
+    # build may count as a success. Without !cancelled() a skipped review would skip this job too.
+    if: >-
+      ${{ !cancelled() && needs.build.outputs.version_name != ''
+      && (needs.check.outputs.repair != 'true' || needs.repair.outputs.outcome == 'ok') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: signing
@@ -372,8 +376,8 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [check, sign]
-    if: ${{ needs.check.outputs.publish == 'true' }}
+    needs: [check, repair, sign]
+    if: ${{ !cancelled() && needs.sign.result == 'success' && needs.check.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -389,6 +393,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.sign.outputs.version_name }}
+          REVIEW: ${{ needs.repair.outputs.outcome == 'ok' && needs.repair.outputs.report || '' }}
         run: |
           if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+personal\.[0-9]+$ ]]; then
             echo "::error::$TAG is not a stable Encore version."
@@ -420,6 +425,12 @@ jobs:
             "Encore $TAG, an unofficial build of NuvioTV." "" \
             "Built from Nuvio [$nuvio](https://github.com/NuvioMedia/NuvioTV/tree/$nuvio)" \
             "and Encore commit [$GITHUB_SHA](https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)." > "$RUNNER_TEMP/notes.md"
+          # Doubts from Claude's review. The app shows these notes too. Without backticks nothing can leave the block.
+          doubts=$(sed '/^RESULT:/d; /[^[:space:]]/,$!d' <<< "${REVIEW//\`/\'}" | fmt -s -w 60)
+          if [[ -n "$doubts" ]]; then
+            printf '%s\n' "" "Claude reviewed this version and found nothing that stops it. Its notes, not checked:" "" \
+              '```text' "${doubts:0:3000}" '```' >> "$RUNNER_TEMP/notes.md"
+          fi
           gh release create "$TAG" signed/*.apk \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
@@ -427,20 +438,23 @@ jobs:
             --notes-file "$RUNNER_TEMP/notes.md" \
             --latest
 
-  # Claude (Opus) resolves the clash or the failed build, once per Nuvio version and in at most two rounds:
-  # repair, verify, and if that fails repair2, verify2. The repair jobs hold the Claude token, so they run no code
-  # of Nuvio or others: no Gradle, no scripts. Nothing trusts their result before a verify job has checked it.
+  # Claude (Opus) repairs a clash or a failed build, or reviews a version that passed: a clean merge can still break
+  # what we changed. After the build, so a failed build costs no review as well. Once per Nuvio version and in at most
+  # two rounds: repair, verify, and if that fails repair2, verify2. The repair jobs hold the Claude token, so they run no
+  # code of Nuvio or others: no Gradle, no scripts. Nothing trusts their result before a verify job has checked it.
   repair:
+    name: Claude's review or repair
     needs: [check, build]
     if: >-
       ${{ !cancelled() && needs.check.outputs.repair == 'true'
-      && (needs.build.outputs.conflicts != '' || needs.build.outputs.log != '') }}
+      && (needs.build.outputs.conflicts != '' || needs.build.outputs.log != '' || needs.build.outputs.version_name != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: repair
     permissions:
       contents: read
     outputs:
+      outcome: ${{ steps.claude.outputs.outcome }}
       report: ${{ steps.claude.outputs.report }}
     env: *build-env
     steps:
@@ -454,12 +468,21 @@ jobs:
           name: encore-log-build
           path: ${{ runner.temp }}/repair
 
-      - name: Write down what went wrong
+      - name: Write down the task
         env:
           CONFLICTS: ${{ needs.build.outputs.conflicts }}
         run: |
           mkdir -p "$RUNNER_TEMP/repair"
-          if [[ -n "$CONFLICTS" ]]; then printf '%s\n' "$CONFLICTS" > "$RUNNER_TEMP/repair/clashes.txt"; fi
+          if [[ -n "$CONFLICTS" ]]; then
+            printf '%s\n' "$CONFLICTS" > "$RUNNER_TEMP/repair/clashes.txt"
+          elif [[ ! -f "$RUNNER_TEMP/repair/build.log" ]]; then
+            base=$(git merge-base "$GITHUB_SHA" "$NUVIO_SHA")
+            changed() { git -c core.quotePath=false diff --name-only "$base" "$1" | LC_ALL=C sort; }
+            {
+              printf '%s\n' "Nuvio version that personal is based on: $base" "Files that both Nuvio and Encore changed since then:"
+              LC_ALL=C comm -12 <(changed "$GITHUB_SHA") <(changed "$NUVIO_SHA")
+            } > "$RUNNER_TEMP/repair/review.txt"
+          fi
 
       # The version is pinned; Opus 5.6 needs 2.1.354 or later. bubblewrap keeps the token out of reach of the
       # commands Claude starts, and Ubuntu 24.04 blocks it unless this setting is changed.
@@ -477,7 +500,7 @@ jobs:
       # FORK-REPAIRS.md, and use the Git commands that Claude Code itself knows to be read-only. No rule allows Bash:
       # one like "git diff *" would also allow --output, which writes any file. What is not allowed is refused.
       - &claude
-        name: Let Claude repair it
+        name: Let Claude review or repair it
         id: claude
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -490,17 +513,20 @@ jobs:
             local end
             end=$(openssl rand -hex 16)
             printf '%s\n' "report<<$end" "${1:0:20000}" "$end" >> "$GITHUB_OUTPUT"
+            printf '%s\n' '```text' "${1//\`/\'}" '```' >> "$GITHUB_STEP_SUMMARY"
           }
-          stop() { report "$1"; echo "::error::The repair did not succeed, see the report in the issue."; exit 1; }
+          stop() { report "$1"; echo "::error::Claude stopped or did not finish, see the report in the issue."; exit 1; }
           [[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]] || stop "The repair agent did not run: the repair environment has no CLAUDE_CODE_OAUTH_TOKEN."
 
           input=$RUNNER_TEMP/repair out=$RUNNER_TEMP/claude/out
           mkdir -p "$out"
           # The instructions come from personal, never from the merged files. Without the header between the two "---".
           git show "$GITHUB_SHA:.claude/agents/fork-repair.md" | awk 'n > 1; /^---$/ { n++ }' > "$out/instructions.md"
-          round="This is the first of at most two rounds."
+          review=false task="Repair it. This is the first of at most two rounds. What went wrong is in $input, in these files:"
           if [[ "$GITHUB_JOB" == repair2 ]]; then
-            round="This is the second and last round: the files already hold the repair of the first round, which did not pass."
+            task="Repair it. This is the second and last round: the files already hold the result of the first round, which did not pass. What went wrong is in $input, in these files:"
+          elif [[ -f "$input/review.txt" ]]; then
+            review=true task="It merged without a clash, and the tests and the release build passed. Review it. Where to start is in $input, in this file:"
           fi
 
           # Claude Code keeps long command outputs here for Claude to read; the home folder is closed to it.
@@ -508,7 +534,7 @@ jobs:
           code=0
           # On standard input: --allowedTools and others would take a prompt behind them for one more value.
           printf '%s\n' "Nuvio $NUVIO_TAG (commit $NUVIO_SHA) was merged into Encore's personal branch (commit $GITHUB_SHA)." \
-            "$round" "What went wrong is in $input, in these files:" "$(ls "$input")" "Repair it according to your instructions." |
+            "$task" "$(ls "$input")" "Follow your instructions for that task." |
             timeout 60m "$RUNNER_TEMP/claude/node_modules/.bin/claude" -p \
               --model claude-opus-5-6 --effort high --output-format json --max-turns 400 \
               --permission-mode dontAsk --permission-prompts none \
@@ -527,12 +553,23 @@ jobs:
             if [[ $code == 124 ]]; then text="It ran out of time (1 hour)."; fi
             stop "The repair agent did not finish (exit code $code): ${text:-$(tail -c 2000 "$out/errors.txt")}"
           fi
-          grep -qx 'RESULT: REPAIRED' <<< "$text" || stop "${text:-The repair agent gave no report.}"
+          # Exactly one known result line that fits the task and the files. Anything else counts as not finished.
+          changed=$(git status --porcelain -- app)
+          case "$review $(grep '^RESULT:' <<< "$text" || true)" in
+            'true RESULT: OK') [[ -n "$changed" ]] || outcome=ok ;;
+            'true RESULT: REPAIRED') [[ -z "$changed" ]] || outcome=repaired ;;
+            'false RESULT: REPAIRED') outcome=repaired ;;
+            *' RESULT: STOPPED') outcome=stopped ;;
+          esac
+          [[ -n "${outcome:-}" ]] || stop "The repair agent gave no clear result, or one that does not fit its changes. Its report: ${text:-none}"
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          [[ $outcome != stopped ]] || stop "$text"
           report "$text"
 
       # A merge commit with both parents; the bundle holds only what the two sides do not have.
       - &pack
         name: Pack the result
+        if: ${{ steps.claude.outputs.outcome == 'repaired' }}
         run: |
           # Only what Claude may change; its sandbox can leave empty files elsewhere.
           git add -A -- app/src app/build.gradle.kts FORK-REPAIRS.md
@@ -541,6 +578,7 @@ jobs:
           git bundle create -q "$RUNNER_TEMP/repair.bundle" refs/heads/repair "^$GITHUB_SHA" "^$NUVIO_SHA"
 
       - &keep
+        if: ${{ steps.claude.outputs.outcome == 'repaired' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: encore-${{ github.job }}
@@ -552,7 +590,7 @@ jobs:
   verify:
     needs: [check, repair]
     # Without !cancelled() this job is skipped, because the build before the repair failed.
-    if: ${{ !cancelled() && needs.repair.result == 'success' }}
+    if: ${{ !cancelled() && needs.repair.result == 'success' && needs.repair.outputs.outcome == 'repaired' }}
     continue-on-error: true # a second round may follow; only the output "tree" says that it passed
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -696,6 +734,7 @@ jobs:
           NUVIO_SHA: ${{ needs.check.outputs.nuvio_sha }}
           TREE: ${{ needs.verify2.outputs.tree || needs.verify.outputs.tree }}
           CONFLICTS: ${{ needs.build.outputs.conflicts }}
+          BUILT: ${{ needs.build.outputs.version_name }}
           REPORT: ${{ needs.verify2.outputs.tree != '' && needs.repair2.outputs.report || needs.repair.outputs.report }}
         run: |
           fail() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "::error::$1"; exit 1; }
@@ -723,8 +762,12 @@ jobs:
             title="TEST, do not merge: Nuvio $NUVIO_TAG" draft=true
             after="**This is a test, do not merge it.** It is never published. Close it and delete the branch when done."
           fi
+          why="did not work by itself. Claude repaired it, and the repair passed."
           if [[ -n "$CONFLICTS" ]]; then
             what=$'Clashing files:\n'$CONFLICTS
+          elif [[ -n "$BUILT" ]]; then
+            what="Nothing clashed, and the tests and the release build passed. Claude's review found a problem, see its report."
+            why="passed its tests, but Claude's review found a problem in it. Claude fixed that, and the fix passed."
           else
             what="Nothing clashed, but the tests or the release build failed."
           fi
@@ -732,7 +775,7 @@ jobs:
           # Phones cut off long lines in it, so fmt breaks them at spaces.
           block() { local text=${1//\`/\'}; text=$(fmt -s -w 36 <<< "$text"); printf '%s\n' '```text' "${text:0:$2}" '```' ""; }
           {
-            printf '%s\n' "@$OWNER The update to Nuvio $NUVIO_TAG did not work by itself. Claude repaired it, and the repair passed." "" "$after" "" "### What went wrong" ""
+            printf '%s\n' "@$OWNER The update to Nuvio $NUVIO_TAG $why" "" "$after" "" "### What went wrong" ""
             block "$what" 5000
             printf '%s\n' "### Files Claude changed" ""
             block "$others" 5000
@@ -761,13 +804,13 @@ jobs:
   # After a successful repair the pull request is the only message.
   report:
     needs: [check, build, sign, publish, repair, verify, repair2, verify2, propose]
-    # "cancelled" covers a job that timed out; a run cancelled by hand is left alone. A build that may be repaired
-    # does not count as failed, so its missing version tells. A failed check by hand is seen on the spot.
+    # "cancelled" covers a job that timed out; a run cancelled by hand is left alone. Failures that a repair may still
+    # solve do not count as failed, so a missing signed app tells. A failed check by hand is seen on the spot.
     if: >-
       ${{ !cancelled() && needs.propose.result != 'success'
       && ((needs.check.result != 'success' && github.event_name != 'workflow_dispatch')
       || (needs.check.outputs.build == 'true' && needs.check.outputs.nuvio_tag != ''
-      && (needs.build.outputs.version_name == '' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')))) }}
+      && (needs.sign.result != 'success' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -781,6 +824,8 @@ jobs:
           NUVIO_TAG: ${{ needs.check.outputs.nuvio_tag }}
           CONFLICTS: ${{ needs.build.outputs.conflicts }}
           PUBLISH: ${{ needs.check.outputs.publish }}
+          # Empty unless a version that passed its build was waiting for Claude's review.
+          REVIEWED: ${{ needs.check.outputs.repair == 'true' && needs.build.outputs.version_name != '' && (needs.repair.outputs.outcome || 'unfinished') || '' }}
           # The first round's reason counts only if there was no second result.
           REASON: >-
             ${{ needs.check.outputs.reason || needs.propose.outputs.reason || needs.verify2.outputs.reason
@@ -789,6 +834,11 @@ jobs:
         run: |
           if [[ -n "$NUVIO_TAG" ]]; then
             title="Encore update to $NUVIO_TAG failed" what="The update to Nuvio $NUVIO_TAG failed."
+            case "$REVIEWED" in
+              stopped) what="Nuvio $NUVIO_TAG passed its tests, but Claude's review found a problem that it may not fix itself." ;;
+              repaired) what="Nuvio $NUVIO_TAG passed its tests, but Claude's review found a problem, and its fix did not pass." ;;
+              unfinished) what="Nuvio $NUVIO_TAG passed its tests, but was not reviewed: Claude did not finish." ;;
+            esac
           else
             title="Encore check failed" what="The check for a new Nuvio version failed."
           fi
@@ -814,8 +864,12 @@ jobs:
           # Phones cut off long lines in it, so fmt breaks them at spaces.
           details=${details//\`/\'}
           details=$(fmt -s -w 36 <<< "$details")
+          how=""
+          if [[ "$REVIEWED" == @(stopped|repaired|unfinished) && "$PUBLISH" == true ]]; then
+            how="To publish it as it is, start \"Build Encore\" by hand with Nuvio tag $NUVIO_TAG and publish on. For a new review, delete this issue; the next daily check then starts over."
+          fi
           printf '%s\n' \
-            "@$OWNER $what Nothing was published; the installed app keeps working." "" \
+            "@$OWNER $what Nothing was published; the installed app keeps working. $how" "" \
             '```text' "${details:0:30000}" '```' "" \
             "[The run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)" > body.md
           if [[ -n "$number" ]]; then

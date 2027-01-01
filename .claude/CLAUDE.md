@@ -1,16 +1,16 @@
 # Encore
 
-A personal, unofficial fork of [NuvioTV](https://github.com/NuvioMedia/NuvioTV) (Kotlin, Compose for TV, Media3) for one Android TV device. Encore is the latest **stable** Nuvio plus a small series of commits on the branch `personal`. New Nuvio releases are merged, tested, signed and published by GitHub Actions; the app then offers them in its update banner. When a merge clashes or a build fails, an unattended Claude agent repairs it, a separate job checks the repair, and the owner approves it.
+A personal, unofficial fork of [NuvioTV](https://github.com/NuvioMedia/NuvioTV) (Kotlin, Compose for TV, Media3) for one Android TV device. Encore is the latest **stable** Nuvio plus a small series of commits on the branch `personal`. New Nuvio releases are merged, tested, reviewed, signed and published by GitHub Actions; the app then offers them in its update banner. An unattended Claude agent reviews every new version against `FORK.md`, and repairs it when a merge clashes, a build fails or the review finds a problem. A separate job checks the repair, and the owner approves it.
 
 Every change we make has to survive that. Each extra line in a Nuvio file is a possible clash later, so the best change is small, separate and described.
 
 | File | What it is for |
 |---|---|
-| `FORK.md` | **Read this first.** One section per change: what it does, its files, what must stay true, tests, when to drop it. The repair agent works from it. |
+| `FORK.md` | **Read this first.** One section per change: what it does, its files, what must stay true, tests, when to drop it. The review and the repair agent work from it: what is not in it is not checked. |
 | `FORK-REPAIRS.md` | Log of earlier repairs. Lines are only ever added. |
-| `.claude/agents/fork-repair.md` | Instructions of the repair agent. Not for interactive use. |
+| `.claude/agents/fork-repair.md` | Instructions of the agent that reviews and repairs. Not for interactive use. |
 | `.github/encore/repair_guard.py` | Refuses repairs that change something they may not. |
-| `.github/workflows/encore-build.yml` | Daily check, build, signing, release and repair. |
+| `.github/workflows/encore-build.yml` | Daily check, build, review, signing, release and repair. |
 | `BACKLOG.md`, `docs/plans/` | Ideas and plans. Local only, ignored by Git. |
 
 Nuvio's own `README.md` and `CONTRIBUTING.md` are about Nuvio, not about this fork. Leave them unchanged.
@@ -28,9 +28,9 @@ Nuvio's own `README.md` and `CONTRIBUTING.md` are about Nuvio, not about this fo
 
 **Always**
 
-- [ ] `FORK.md`: add or update the section. "Files", "Must stay true", "Tests", "When porting" and "Drop when" are what the repair agent has to go on.
+- [ ] `FORK.md`: add or update the section. "Files", "Must stay true", "Tests", "When porting" and "Drop when" are what the review and the repair have to go on.
 - [ ] Tests that fail without the change. The release build runs only the test list in `encore-build.yml` (step "Unit tests"). If the new test is in another package, add it there, or it never runs.
-- [ ] Merge check against Nuvio's newest release and newest beta (command below). A clean merge is not proof: also read what Nuvio changed around our hook. Git once merged our ratings cleanly while they broke a retry.
+- [ ] Merge check against Nuvio's newest release and newest beta (command below). A clean merge is not proof: also read what Nuvio changed around our hook. Git once merged our ratings cleanly while they broke a retry. The automatic review looks at this again for every new version, but it only knows what `FORK.md` tells it.
 
 **If the change touches...**
 
