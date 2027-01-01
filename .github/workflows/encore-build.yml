@@ -128,7 +128,8 @@ jobs:
     permissions:
       contents: read
     outputs:
-      version_name: ${{ steps.collect.outputs.version_name }}
+      # Only with the APK really stored: the job can still fail or time out during the upload.
+      version_name: ${{ steps.unsigned.outputs.artifact-id && steps.collect.outputs.version_name || '' }}
       conflicts: ${{ steps.merge.outputs.conflicts }}
       log: ${{ steps.log.outputs.artifact-id }}
     env: &build-env
@@ -270,7 +271,9 @@ jobs:
           cp "$out/app-full-arm64-v8a-release.apk" "$RUNNER_TEMP/unsigned/app.apk"
           echo "version_name=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Keep the unsigned APK
+        id: unsigned
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: encore-unsigned
           path: ${{ runner.temp }}/unsigned/app.apk
@@ -280,11 +283,11 @@ jobs:
   # Holds the signing key, so it runs no repository code: no checkout, no Gradle.
   sign:
     needs: [check, build, repair]
-    # A version that Claude has to review waits for its "ok". Not the build's result: with continue-on-error a failed
-    # build may count as a success. Without !cancelled() a skipped review would skip this job too.
+    # A version that Claude has to review waits for its "ok". Not only the build's result: with continue-on-error a
+    # failed build may count as a success. Without !cancelled() a skipped review would skip this job too.
     if: >-
-      ${{ !cancelled() && needs.build.outputs.version_name != ''
-      && (needs.check.outputs.repair != 'true' || needs.repair.outputs.outcome == 'ok') }}
+      ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.version_name != ''
+      && (needs.check.outputs.repair != 'true' || (needs.repair.result == 'success' && needs.repair.outputs.outcome == 'ok')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: signing
@@ -447,7 +450,8 @@ jobs:
     needs: [check, build]
     if: >-
       ${{ !cancelled() && needs.check.outputs.repair == 'true'
-      && (needs.build.outputs.conflicts != '' || needs.build.outputs.log != '' || needs.build.outputs.version_name != '') }}
+      && (needs.build.outputs.conflicts != '' || needs.build.outputs.log != ''
+      || (needs.build.result == 'success' && needs.build.outputs.version_name != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: repair
@@ -473,15 +477,13 @@ jobs:
           CONFLICTS: ${{ needs.build.outputs.conflicts }}
         run: |
           mkdir -p "$RUNNER_TEMP/repair"
+          base=$(git merge-base "$GITHUB_SHA" "$NUVIO_SHA")
+          echo "$base" > "$RUNNER_TEMP/repair/base.txt"
           if [[ -n "$CONFLICTS" ]]; then
             printf '%s\n' "$CONFLICTS" > "$RUNNER_TEMP/repair/clashes.txt"
           elif [[ ! -f "$RUNNER_TEMP/repair/build.log" ]]; then
-            base=$(git merge-base "$GITHUB_SHA" "$NUVIO_SHA")
             changed() { git -c core.quotePath=false diff --name-only "$base" "$1" | LC_ALL=C sort; }
-            {
-              printf '%s\n' "Nuvio version that personal is based on: $base" "Files that both Nuvio and Encore changed since then:"
-              LC_ALL=C comm -12 <(changed "$GITHUB_SHA") <(changed "$NUVIO_SHA")
-            } > "$RUNNER_TEMP/repair/review.txt"
+            LC_ALL=C comm -12 <(changed "$GITHUB_SHA") <(changed "$NUVIO_SHA") > "$RUNNER_TEMP/repair/review.txt"
           fi
 
       # The version is pinned; Opus 5.6 needs 2.1.354 or later. bubblewrap keeps the token out of reach of the
@@ -526,7 +528,7 @@ jobs:
           if [[ "$GITHUB_JOB" == repair2 ]]; then
             task="Repair it. This is the second and last round: the files already hold the result of the first round, which did not pass. What went wrong is in $input, in these files:"
           elif [[ -f "$input/review.txt" ]]; then
-            review=true task="It merged without a clash, and the tests and the release build passed. Review it. Where to start is in $input, in this file:"
+            review=true task="It merged without a clash, and the tests and the release build passed. Review it. Where to start is in $input, in these files:"
           fi
 
           # Claude Code keeps long command outputs here for Claude to read; the home folder is closed to it.
@@ -553,9 +555,10 @@ jobs:
             if [[ $code == 124 ]]; then text="It ran out of time (1 hour)."; fi
             stop "The repair agent did not finish (exit code $code): ${text:-$(tail -c 2000 "$out/errors.txt")}"
           fi
-          # Exactly one known result line that fits the task and the files. Anything else counts as not finished.
+          # Exactly one known result line that fits the task and the files. Anything else counts as not finished, also
+          # a second one that is indented, bold or in a sentence.
           changed=$(git status --porcelain -- app)
-          case "$review $(grep '^RESULT:' <<< "$text" || true)" in
+          case "$review $(grep -iE 'RESULT:|RESULT\W+(OK|REPAIRED|STOPPED)\b' <<< "$text" || true)" in
             'true RESULT: OK') [[ -n "$changed" ]] || outcome=ok ;;
             'true RESULT: REPAIRED') [[ -z "$changed" ]] || outcome=repaired ;;
             'false RESULT: REPAIRED') outcome=repaired ;;
@@ -686,6 +689,7 @@ jobs:
             done < "$RUNNER_TEMP/added.txt"
           fi
           mkdir -p "$RUNNER_TEMP/repair"
+          git merge-base "$GITHUB_SHA" "$NUVIO_SHA" > "$RUNNER_TEMP/repair/base.txt"
           cd "$RUNNER_TEMP/repair"
           if [[ -n "$CONFLICTS" ]]; then printf '%s\n' "$CONFLICTS" > clashes.txt; fi
           if [[ -n "$REASON" ]]; then printf '%s\n' "$REASON" > refused.txt; fi
@@ -825,7 +829,7 @@ jobs:
           CONFLICTS: ${{ needs.build.outputs.conflicts }}
           PUBLISH: ${{ needs.check.outputs.publish }}
           # Empty unless a version that passed its build was waiting for Claude's review.
-          REVIEWED: ${{ needs.check.outputs.repair == 'true' && needs.build.outputs.version_name != '' && (needs.repair.outputs.outcome || 'unfinished') || '' }}
+          REVIEWED: ${{ needs.check.outputs.repair == 'true' && needs.build.result == 'success' && needs.build.outputs.version_name != '' && (needs.repair.outputs.outcome || 'unfinished') || '' }}
           # The first round's reason counts only if there was no second result.
           REASON: >-
             ${{ needs.check.outputs.reason || needs.propose.outputs.reason || needs.verify2.outputs.reason

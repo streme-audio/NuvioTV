@@ -25,7 +25,7 @@ Encore is the latest stable Nuvio with a few changes on top:
 
 Download the APK from the [latest release](https://github.com/streme-audio/NuvioTV/releases/latest) and install it on your Android TV device. It is built for 64-bit ARM (`arm64-v8a`) only. After that, Encore offers new versions itself.
 
-New stable Nuvio releases are merged, tested and built automatically by GitHub Actions.
+New stable Nuvio releases are merged, tested, built and reviewed automatically by GitHub Actions.
 
 ## Credits and license
 
